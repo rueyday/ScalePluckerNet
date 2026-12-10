@@ -1,7 +1,7 @@
 """Training data for the matcher: one item = (C (N1,N2) GT correspondence matrix, plucker1 (N1,6), plucker2 (N2,6)),
 plucker1 = REFERENCE, plucker2 = QUERY, rows [m; d].  No input normalization: the network is Sim(3)-invariant.
 
-    PairData(folder)        a split written by fullrange_sp5_gen.py, <data_dir>/<dataset>_<split>/{matches,plucker1,
+    PairData(folder)        a split written by synthetic_gen.py, <data_dir>/<dataset>_<split>/{matches,plucker1,
                             plucker2}.pkl, served from a packed memory-mapped copy built next to it once
     BucketBatchSampler      batches of same-shape pairs (the generator snaps sizes to a grid)
 
@@ -65,7 +65,7 @@ def _pack(folder):
 
 
 class PairData(Dataset):
-    def __init__(self, folder, max_lines=6000):
+    def __init__(self, folder, max_lines=4000):
         self.max_lines = max_lines
         pk = os.path.join(folder, PACK)
         if not os.path.isdir(pk):

@@ -1,4 +1,4 @@
-# ScalePluckerNet — SCALAR
+# ScalePluckerNet
 
 **Sim(3) registration of 3D line maps across sensor modalities.** ScalePluckerNet
 is a scale-aware Plücker line matcher trained on fully synthetic, SLAM-calibrated
@@ -8,8 +8,8 @@ line map — recovering scale, rotation and translation from line geometry alone
 
 **Explanation, theory, and full results live on the
 [project page](https://rueyday.github.io/scale-aware-cross-modal-registration/).**
-It lives in the parent
-[SCALAR repo](https://github.com/rueyday/scale-aware-cross-modal-registration) with the benchmarks and
+It lives in the parent repo
+[scale-aware-cross-modal-registration](https://github.com/rueyday/scale-aware-cross-modal-registration) with the benchmarks and
 evaluation tools; this README covers only the codebase.
 
 ---
@@ -21,18 +21,26 @@ lines [m; d] -> ordinal shape-context encoder -> 12 self/cross attention layers 
              -> L2 descriptors + matchability marginals -> balanced Sinkhorn OT (mu 0.1, 30 iterations) -> P
 ```
 
-**Encoder (ordinal shape context).** Every line gets its unit direction `d` and its perpendicular offset `q`
-from the cloud's least-squares centre (the point closest to all lines, which moves with the map under Sim(3)).
-For line `i`, every other line is ranked by affine-Grassmannian Graff(1,3) chordal distance (offsets divided by
-the median `|q|`). The ranking is cut into 8 quantile shells (nearest 1/512 of the map ... the farthest quarter),
-and in each shell the mean and std of `cos^2(d_i, d_j)`, `cos^2(d_i, u_ij)`, `cos^2(d_j, u_ij)` (`u_ij` = unit
-direction of `q_j - q_i`) give a 48-D feature, then an MLP. Only an ORDER and squared cosines reach the network,
-so it is exactly invariant to Sim(3) and to each line's Plücker sign, needs no input normalization, and quantile
-shells describe the same share of a 150-line query and a 4000-line reference.
+**Encoder (ordinal shape context; tag `ordinal_r5k4`, shipped 2026-12-04).** Every line gets its unit direction `d` and its foot point
+`q`, the perpendicular offset from the cloud's least-squares centre (the point closest to all lines, which moves with
+the map under Sim(3)). For line `i`, every other line is ranked by foot-point distance `|q_j - q_i|` (a ranking needs
+no scale), and the ranking is cut into 5 quantile shells (rank edges 4, 16, 64, 256, 512 of 512). Per pair
+`(i, j)`, with `u` the unit direction of `q_j - q_i`: the angles `theta = arccos|c|` of `(d_i, d_j)`, `(d_i, u)`, `(d_j, u)`. Per shell:
+the means of `cos 2k theta` and `sin 2k theta`, k = 1..4, for each angle (24) -> 24 x 5 = 120, plus per line `|q_i| / max_j |q_j|`
+(how far out the line sits in its map) = 121 inputs -> MLP 121 -> 256 -> 256 -> 128. Only an ORDER, sign-invariant angles and a
+ratio of distances reach the network, so it is exactly invariant to Sim(3) and to each line's Plücker sign, and quantile shells
+describe the same share of a 150-line query and a 4000-line reference.
+The networks run under bf16 autocast on CUDA; geometry, the ordering, the matching cost and Sinkhorn stay fp32. This is
+the only architecture in main. Its checkpoint is `v150_fsp13_r5k4` (from scratch on fsp13, 200 epochs; settled real cells
+strict / rot<5 526 / 660 of 1474 vs v124 526 / 647, a tie). On the same recipe 8 shells (v153), 4 shells (v156, through epoch 140) and 8 attention
+layers (v154) all trailed it. The previous encoder `ordinal_f8` (8 shells, cos only, 192 inputs; shipped checkpoint v124)
+runs with `~/spn-f8/lib/model.py`; `load_matcher` refuses every other checkpoint. The previous
+encoder (`ordinal_f4t`, K 4 + joint terms + triple product, 216 inputs; v113-v121, v117) was dropped as over-engineered
+(it did not prove itself on the real cells); its checkpoints need that model code.
 
 **Matching.** SuperGlue-style residual attentional propagation; the matchability head sees each line plus the
-other cloud's global mean/max and outputs the Sinkhorn marginals. Loss: balanced BCE on the plan + 0.2 x
-cross-entropy of the marginals against the has-a-GT-match indicator.
+other cloud's global mean/max and outputs the Sinkhorn marginals. Loss: balanced BCE on the plan (the marginals learn through it; earlier runs also had a
+0.2 x matchability cross-entropy on them, removed 2026-10-29).
 
 Earlier encoders (graff k-NN, absolute-rank ordinal, the order* family, bin ablations), the dustbin, sign-even
 embeddings, geometric attention and graph wavelets were all measured and removed; the checkpoints that used them
@@ -55,10 +63,10 @@ registration.py        END-TO-END: two line maps -> matcher -> Sim(3) (R, t, s)
 lib/model.py           the matcher (one architecture) + load_matcher
 lib/sim3_solver.py     the Sim(3) estimator, numpy reference (frozen)
 cpp/                   the same estimator in C++ (header-only, Eigen) + its pybind11 module
-lib/utils.py           Plücker conversion + the line merge (prepare_lines); numpy only
 lib/{dataloader,loss,trainer}.py   training
 train.py               training entry point (defaults = the shipped recipe)
-fullrange_sp5_gen.py   synthetic training-pair generator (indoor + spacecraft + outdoor), work in progress
+synthetic_gen.py       synthetic training-pair generators: fsp8 (the recipe: random primitive compositions, one shared
+                       nuisance range), fsp5 (v102's data), fsp9, fsp10 (fsp8 nudged toward the real cells)
 output/                checkpoints
 ```
 
@@ -68,15 +76,16 @@ output/                checkpoints
 python registration.py query.npy reference.npy --ckpt output/<dataset>/<run>/best_val_checkpoint.pth
 ```
 
-Each map is `(N, 6)` segment endpoints `[p1 p2]`; the result maps the query onto the reference,
-`x_ref = s R x_query + t`. The pipeline: segments -> Plücker -> merge near-identical lines
-(`lib.utils.prepare_lines`: < 5 deg apart and < 2% of the map extent) -> uniform sample of 6000 merged lines (the inference limit: ~100 ms per pair on the RTX 5090) ->
-matcher -> solver.
+Each map is an `(N, 6)` Plücker line cloud `[m; d]`; the result maps the query onto the reference,
+`x_ref = s R x_query + t`. The pipeline: uniform sample of 4000 lines (the training cap; the inference limit: ~100 ms per pair on
+the RTX 5090) ->
+matcher -> solver. This repo works in Plücker coordinates only: converting segments is map preparation, in the parent
+repo's `tools/line_prep.py`. Lines are not merged (dropped 2026-10-30); the cap samples the raw segments uniformly.
 
 ```python
 from registration import load_matcher, register, solve_sim3
 model = load_matcher(ckpt, device)
-R, t, s = register(query_segments, reference_segments, model, device)
+R, t, s = register(p_q, p_r, model, device)   # Plücker maps (N,6) [m; d]
 R, t, s = solve_sim3(p_q, p_r, prob)        # the solver alone: Plücker (N,6) [m; d], prob (Nr, Nq)
 ```
 
@@ -87,8 +96,9 @@ refit_iters=3, sx_max=1e3)`:
 
 1. candidate correspondences = the top-`topk` matcher scores;
 2. `nsamp` random 2-line samples; drop near-parallel pairs, `|d1 x d2| > skew_min` on both maps;
-3. per sample, Kabsch rotation plus its 180-degree flip about reference line 1 (the other relative
-   line sign), then `(t, s)` by least squares on `m_r = s R m_q + t x (R d_q)`;
+3. per sample, the two exact solutions of a 2-line Sim(3): Kabsch with line 2's query direction sign-aligned
+   so that `d1.d2` has the same sign in both maps, plus its 180-degree turn about the reference lines'
+   common normal; then `(t, s)` by least squares on `m_r = s R m_q + t x (R d_q)`;
 4. the hypothesis with the most G(2,4) inliers wins (`||Yq^T Yr||_F^2 > proj_thresh`), counted with an
    exact early exit;
 5. `refit_iters` closed-form alternating steps on the winner's inliers; a step stops if the scale is
@@ -119,17 +129,17 @@ numpy.
 ## Training
 
 ```bash
-python train.py --dataset synthetic_fsp5q8k --name <run> --live [--gpu_mem_frac 0.7]
+python synthetic_gen.py fsp8 --name <dataset> --n_train 300000 --n_valid 3000 --workers 20   # write the split once
+python train.py --dataset <dataset> --name <run> [--gpu_mem_frac 0.7]
 python train.py ... --resume output/<dataset>/<run>/checkpoint.pth     # weights, optimizer, schedule, epoch
 python train.py ... --init_from <ckpt>                                  # weights only
 ```
 
-The defaults are the shipped (v102) recipe: 200 epochs x 32000 pairs, Adam 5e-4 with a cosine anneal to 1e-6,
-32 samples per step, matchability weight 0.2, clouds capped at 6000 lines (every matched line kept; v102 itself trained at 8000). Batches are
+The defaults are the recipe (v113/v114 on fsp8): 200 epochs x 32000 pairs, Adam 5e-4 with a cosine anneal to 1e-6,
+32 samples per step, clouds uniformly capped at 4000 lines as at inference (GT matches of dropped lines removed), TF32 off (it reorders the encoder's neighbours). Batches are
 same-shape buckets (the generator snaps sizes to a grid) of `min(32, 16384 // n, 8400000 // n^2)` pairs.
-`--live` generates a fresh epoch with `fullrange_sp5_gen.py` in the background while the current one trains;
-without it the trainer reads `dataset/<dataset>_train/` (served from a packed, memory-mapped copy it builds
-once). Validation always reads `dataset/<dataset>_valid/`.
+The trainer reads a split written by `synthetic_gen.py`, `dataset/<dataset>_train/` (served from a packed,
+memory-mapped copy it builds once; each epoch samples 32000 pairs of it), and validates on `dataset/<dataset>_valid/`.
 
 TensorBoard goes to `output/<dataset>/<run>/`; `WANDB=1` mirrors it to Weights & Biases (run id = md5 of the
 run name, so restarts and the parent repo's `tools/wandb_backfill.py` update the same run).
@@ -144,5 +154,7 @@ benchmarks many times; rank checkpoints by registration on the parent repo's cel
 `[d; m]`. Sim(3) law: `d' = R d`, `m' = s R m + t x d'`. Lines are sign-ambiguous (`[m; d] ~ [-m; -d]`). The
 **matcher** is invariant by construction (above). The **solver** never canonicalizes: foot points `d x m` and
 the G(2,4) projector are sign-invariant, the `(t, s)` solve sign-aligns each line to its reference
-(`sign((R d_q).d_r)`), and the two relative signs of a 2-line sample are both proposed (Kabsch + its
-180-degree flip about reference line 1), letting the G(2,4) inlier count arbitrate.
+(`sign((R d_q).d_r)`), and a 2-line sample proposes its two exact solutions: the relative sign of the two
+lines is observable without the pose (`d1.d2` keeps its sign under a rotation), and the remaining ambiguity is
+the 180-degree turn about the common normal, which maps each line onto itself reversed; the G(2,4) inlier count
+arbitrates.

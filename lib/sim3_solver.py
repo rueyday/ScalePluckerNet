@@ -64,38 +64,48 @@ def _observable(d, T, skew_min):
     """Keep line pairs that are not near-parallel: |d1 x d2| = sin(angle) > skew_min."""
     return np.linalg.norm(np.cross(d[T[:, 0]], d[T[:, 1]]), axis=-1) > skew_min
 
-def _alternation_step(dq, fq, dr, fr, R, t, s, sx_max=np.inf):
-    """One step of closed-form alternating descent on the Grassmann projection cost"""
-    eta = 1.0 / np.sqrt(1.0 + (fr * fr).sum(-1))
-    y = eta[:, None] * fr                                  # reference [f; 1]/n, spatial part
-    u = dq @ R.T                                           # transformed query direction
-    q = s * fq @ R.T + t                                   # transformed query foot
-    perp = lambda a: a - u * (u * a).sum(-1, keepdims=True)
+def _alternation_step_batch(dq, fq, dr, fr, R, t, s, sx_max=np.inf):
+    """One step of closed-form alternating descent on the Grassmann projection cost, for N problems at once:
+    dq, fq, dr, fr (N, L, 3), R (N, 3, 3), t (N, 3), s (N,) -> (R, t, s, ok); rows with ok False are degenerate
+    (the caller keeps their previous pose)."""
+    eta = 1.0 / np.sqrt(1.0 + (fr * fr).sum(-1))                       # (N, L)
+    y = eta[..., None] * fr                                            # reference [f; 1]/n, spatial part
+    u = np.einsum('nij,nlj->nli', R, dq)                               # transformed query direction
+    q = s[:, None, None] * np.einsum('nij,nlj->nli', R, fq) + t[:, None, :]   # transformed query foot
+    dot = lambda a, b: (a * b).sum(-1)
+    perp = lambda a: a - u * dot(u, a)[..., None]
     # block 1: latents
-    lam = (u * dr).sum(-1) / s
-    gam = ((perp(q) * perp(y)).sum(-1) + eta) / ((perp(q) ** 2).sum(-1) + 1.0)
-    alp = (u * (y - gam[:, None] * q)).sum(-1) / s
-    x_dir = dq * lam[:, None]
-    x_aff = dq * alp[:, None] + gam[:, None] * fq
+    lam = dot(u, dr) / s[:, None]
+    pq = perp(q)
+    gam = (dot(pq, perp(y)) + eta) / (dot(pq, pq) + 1.0)
+    alp = dot(u, y - gam[..., None] * q) / s[:, None]
+    x_dir = dq * lam[..., None]
+    x_aff = dq * alp[..., None] + gam[..., None] * fq
     # block 2: similarity Procrustes, with the affine points centred under weights gam
-    H = (gam * gam).sum()
-    if H < 1e-12:
-        return None
-    mux = (gam[:, None] * x_aff).sum(0) / H
-    muy = (gam[:, None] * y).sum(0) / H
-    xa = x_aff - gam[:, None] * mux
-    ya = y - gam[:, None] * muy
-    U, S, Vt = np.linalg.svd(dr.T @ x_dir + ya.T @ xa)
+    H = (gam * gam).sum(-1)
+    Hs = np.where(H < 1e-12, 1.0, H)
+    mux = (gam[..., None] * x_aff).sum(1) / Hs[:, None]
+    muy = (gam[..., None] * y).sum(1) / Hs[:, None]
+    xa = x_aff - gam[..., None] * mux[:, None]
+    ya = y - gam[..., None] * muy[:, None]
+    U, S, Vt = np.linalg.svd(np.einsum('nli,nlj->nij', dr, x_dir) + np.einsum('nli,nlj->nij', ya, xa))
     det = np.linalg.det(U @ Vt)
-    Rn = U @ np.diag([1.0, 1.0, det]) @ Vt
-    Sx = (x_dir ** 2).sum() + (xa ** 2).sum()
-    if Sx / len(dq) > sx_max:     # degenerate: Sx grows like 1/s^2 as the scale collapses
-        return None
-    sn = np.clip((S[0] + S[1] + det * S[2]) / Sx, 1e-3, 1e3)
-    tn = muy - sn * Rn @ mux
-    if not (np.isfinite(Rn).all() and np.isfinite(tn).all() and np.isfinite(sn)):
-        return None
-    return Rn, tn, sn
+    D = np.tile(np.eye(3), (len(U), 1, 1))
+    D[:, 2, 2] = det
+    Rn = U @ D @ Vt
+    Sx = (x_dir ** 2).sum((1, 2)) + (xa ** 2).sum((1, 2))
+    # degenerate: Sx grows like 1/s^2 as the scale collapses
+    sn = np.clip((S[:, 0] + S[:, 1] + det * S[:, 2]) / np.where(Sx > 0, Sx, 1.0), 1e-3, 1e3)
+    tn = muy - sn[:, None] * np.einsum('nij,nj->ni', Rn, mux)
+    ok = ((H >= 1e-12) & (Sx / dq.shape[1] <= sx_max) & np.isfinite(Rn).all((1, 2)) & np.isfinite(tn).all(1)
+          & np.isfinite(sn))
+    return Rn, tn, sn, ok
+
+def _alternation_step(dq, fq, dr, fr, R, t, s, sx_max=np.inf):
+    """One alternating step for a single problem (L, 3) -> (R, t, s), or None if degenerate."""
+    Rn, tn, sn, ok = _alternation_step_batch(dq[None], fq[None], dr[None], fr[None], R[None], np.asarray(t)[None],
+                                             np.array([s], float), sx_max)
+    return (Rn[0], tn[0], sn[0]) if ok[0] else None
 
 def _best_hypothesis(R, t, s, dq, fq, Yr, thr, chunk=256, block=50):
     """Index of the hypothesis with the most inliers (overlap > thr); the first on ties. """
@@ -127,7 +137,7 @@ def _refit(dq, fq, dr, fr, Yr, R, t, s, thr, iters, sx_max):
     return R, t, float(s)
 
 def solve_sim3(p_q, p_r, prob, topk=300, nsamp=3000, proj_thresh=1.984,
-               skew_min=0.3, seed=0, refit_iters=3, sx_max=1e3):
+               skew_min=0.3, seed=0, refit_iters=3, sx_max=1e3, polish_iters=3):
     """Sim(3) estimate (R, t, s) from a matcher probability matrix, in the caller's frame."""
     # candidate correspondences = the top-k scores, sorted by index
     k = min(topk, prob.size)
@@ -146,16 +156,31 @@ def solve_sim3(p_q, p_r, prob, topk=300, nsamp=3000, proj_thresh=1.984,
     if len(T) == 0:
         return np.eye(3), np.zeros(3), 1.0
 
-    # two rotation hypotheses per sample, then (t, s) for each
-    R0 = _procrustes(dq[T], dr[T])
-    a = dr[T[:, 0]]
-    R = np.concatenate([R0, (2 * a[:, :, None] * a[:, None, :] - np.eye(3)) @ R0])
-    TT = np.concatenate([T, T])
+    # rotation hypotheses per sample: Kabsch on (d1, d2) and on (d1, -d2) -> (d1', d2') (both relative segment signs),
+    # each with its 180-deg twin about the reference lines' common normal (it maps each line onto itself, reversed);
+    # then (t, s) for each; non-finite ones dropped
+    D = dq[T]
+    Rpp = _procrustes(D, dr[T])
+    Rpm = _procrustes(D * np.array([1.0, -1.0])[None, :, None], dr[T])
+    n = np.cross(dr[T[:, 0]], dr[T[:, 1]])
+    n /= np.linalg.norm(n, axis=-1, keepdims=True)
+    Fn = 2 * n[:, :, None] * n[:, None, :] - np.eye(3)
+    R = np.concatenate([Rpp, Fn @ Rpp, Rpm, Fn @ Rpm])
+    TT = np.concatenate([T, T, T, T])
     t, s = _solve_ts(dq[TT], mq[TT], dr[TT], mr[TT], R)
     ok = np.isfinite(t).all(1) & np.isfinite(s)
-    R, t, s = R[ok], t[ok], s[ok]
+    R, t, s, TT = R[ok], t[ok], s[ok], TT[ok]
     if len(R) == 0:
         return np.eye(3), np.zeros(3), 1.0
+    # each hypothesis refined by `polish_iters` alternating steps on its own 2 lines (a degenerate step freezes it)
+    live = np.ones(len(R), bool)
+    for _ in range(polish_iters):
+        i = np.flatnonzero(live)
+        if len(i) == 0:
+            break
+        Rn, tn, sn, good = _alternation_step_batch(dq[TT[i]], fq[TT[i]], dr[TT[i]], fr[TT[i]], R[i], t[i], s[i], sx_max)
+        R[i[good]], t[i[good]], s[i[good]] = Rn[good], tn[good], sn[good]
+        live[i[~good]] = False
 
     #  most G(2,4) inliers wins;  5. refit it on its inliers
     Yr = _basis(dr, fr)

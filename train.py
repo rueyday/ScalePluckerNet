@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Train the matcher (lib/model.py).  The defaults ARE the shipped recipe (v102):
+"""Train the matcher (lib/model.py).  The defaults ARE the shipped recipe (v113/v114):
 
-    python train.py --dataset synthetic_fsp5q8k --name <run> --live [--gpu_mem_frac 0.7]
+    python train.py --dataset <dataset> --name <run> [--gpu_mem_frac 0.7]
 
-Data: --live generates every epoch's pairs with fullrange_sp5_gen.py; without it, the written split
-<data_dir>/<dataset>_train.  Validation always reads <data_dir>/<dataset>_valid.  Resume a run with
+Data: the split written by synthetic_gen.py, <data_dir>/<dataset>_train (each epoch samples train_epoch_size
+pairs from it) and <data_dir>/<dataset>_valid.  Resume a run with
 --resume output/<dataset>/<run>/checkpoint.pth; warm-start the weights only with --init_from <ckpt>.
 """
 import argparse
@@ -18,7 +18,7 @@ import torch
 from torch.utils.data import DataLoader
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from lib.dataloader import BucketBatchSampler, LiveData, PairData, collate  # noqa: E402
+from lib.dataloader import BucketBatchSampler, PairData, collate  # noqa: E402
 from lib.trainer import Trainer  # noqa: E402
 
 
@@ -30,14 +30,14 @@ def parse_args():
     p.add_argument('--out_dir', default='output')
     p.add_argument('--resume', help='checkpoint to resume (weights, optimizer, schedule, epoch)')
     p.add_argument('--init_from', help='checkpoint to take the weights from, with a fresh optimizer and schedule')
-    p.add_argument('--live', action='store_true', help='generate fresh training pairs every epoch')
-    p.add_argument('--live_workers', type=int, default=8, help='generator processes')
     p.add_argument('--epochs', type=int, default=200)
     p.add_argument('--train_epoch_size', type=int, default=32000, help='pairs per epoch (0 = the whole split)')
-    p.add_argument('--lr', type=float, default=5e-4, help='cosine from lr to 1e-6 over the run')
+    p.add_argument('--lr', type=float, default=5e-4)
+    p.add_argument('--schedule', default='cosine', choices=['cosine', 'exp'],
+                   help='cosine: lr -> 1e-6 over the run (shipped); exp: lr x gamma per epoch (PlueckerNet\'s)')
+    p.add_argument('--gamma', type=float, default=0.99, help='per-epoch decay for --schedule exp')
     p.add_argument('--iter_size', type=int, default=32, help='samples per optimizer step')
-    p.add_argument('--match_w', type=float, default=0.2, help='weight of the matchability loss')
-    p.add_argument('--max_lines', type=int, default=6000, help='cap per cloud, keeping every matched line')
+    p.add_argument('--max_lines', type=int, default=4000, help='uniform cap per cloud (as inference), GT matches of the dropped lines removed')
     p.add_argument('--batch_budget', type=int, default=16384, help='bucket batch <= budget // n')
     p.add_argument('--max_bucket', type=int, default=32, help='bucket batch <= max_bucket')
     p.add_argument('--mem_budget', type=int, default=8400000, help='bucket batch <= mem_budget // n^2 (0 = off)')
@@ -56,29 +56,26 @@ def main():
                         handlers=[logging.StreamHandler(sys.stdout)])
     if args.gpu_mem_frac > 0:
         torch.cuda.set_per_process_memory_fraction(args.gpu_mem_frac, args.gpu)
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
+    # NO TF32: the networks run in bf16 anyway, and TF32 in the fp32 geometry (the cdist behind the neighbour
+    # ordering) changed 16% of nearest neighbours vs inference (2026-11-06; v113-v116 were trained with it on)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
     random.seed(args.seed)
+    np.random.seed(args.seed)                       # cap_cloud's draw when --workers 0
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed(args.seed)
     torch.backends.cudnn.deterministic = True
 
-    if args.live:
-        n = args.train_epoch_size or 32000
-        logging.info(f'generating the first epoch ({n} pairs, {args.live_workers} workers)')
-        train = LiveData(n, workers=args.live_workers, seed=args.seed, max_lines=args.max_lines)
-    else:
-        train = PairData(os.path.join(args.data_dir, f'{args.dataset}_train'), args.max_lines)
+    train = PairData(os.path.join(args.data_dir, f'{args.dataset}_train'), args.max_lines)
     sampler = BucketBatchSampler(train, args.train_epoch_size, args.batch_budget, args.max_bucket, args.mem_budget,
                                  args.seed)
-    # live: workers fork per epoch (not persistent) so they read the fresh buffer copy-on-write
     train_loader = DataLoader(train, batch_sampler=sampler, num_workers=args.workers, pin_memory=True,
-                              persistent_workers=args.workers > 0 and not args.live, collate_fn=collate)
+                              persistent_workers=args.workers > 0, collate_fn=collate)
     val = PairData(os.path.join(args.data_dir, f'{args.dataset}_valid'), args.max_lines)
     val_loader = DataLoader(val, batch_size=1, num_workers=2, pin_memory=True, persistent_workers=True,
                             collate_fn=collate)
     logging.info(f'{args.name}: {sampler.epoch_size} pairs/epoch, {len(set(sampler.shapes))} shapes, '
-                 f'{args.epochs} epochs, {"live" if args.live else "file-backed"}')
+                 f'{args.epochs} epochs')
     Trainer(args, train_loader, val_loader, sampler.epoch_size).train()
 
 

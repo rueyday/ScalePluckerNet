@@ -2,6 +2,12 @@
 
     lines [m; d] -> ordinal shape-context encoder -> 12-layer self/cross attention GNN
                  -> L2 descriptors + matchability marginals -> balanced Sinkhorn OT -> P (N1 x N2)
+
+The networks run under bf16 autocast on CUDA; geometry, neighbour ordering, the matching cost and Sinkhorn are always
+fp32.  One architecture (tag 'ordinal_r5k4': 5 shells + rotary harmonics K 4 + |q|/max; SHIPPED 2026-12-04, Ruey: "Ship the candidate
+encoder", then "we can use 4 for now"; 'ordinal_r5q' = the same with K 8, 17:10-19:00 that day); load_matcher refuses any other checkpoint.
+Previous encoders: 'ordinal_f8' (8 shells, cos harmonics only; v123-v147, shipped v124) runs with ~/spn-f8/lib/model.py (main's
+copy before the swap: ~/spn-f8/lib/model_main_ordinal_f8_2026-12-04.py); 'ordinal_f4t' (v113-v121, v117) lives in ~/spn-f4t.
 """
 from copy import deepcopy
 
@@ -45,32 +51,30 @@ def line_offsets(raw):
     return d, dp - d * (d * dp).sum(1, keepdim=True)
 
 
-def graff_order(d, q):
-    """(B,N,N-1): every other line ranked by its AFFINE-GRASSMANNIAN Graff(1,3) distance to line i, nearest first"""
-    sig = q.norm(dim=1).median(dim=1).values.clamp_min(1e-9)
-    q = q / sig.view(-1, 1, 1)
-    one = torch.ones_like(q[:, :1])
-    c0 = F.normalize(torch.cat([q, one], dim=1), dim=1)            # (B,4,N)
-    c1 = torch.cat([d, torch.zeros_like(one)], dim=1)
-    c1 = F.normalize(c1 - c0 * (c1 * c0).sum(1, keepdim=True), dim=1)
-    a, b = torch.triu_indices(4, 4, device=d.device)
-    w = torch.where(a == b, 1.0, 2.0 ** 0.5).to(d.dtype)[:, None]
-    v = (w * (c0[:, a] * c0[:, b] + c1[:, a] * c1[:, b])).transpose(1, 2)      # (B,N,10)
-    return torch.cdist(v, v).argsort(dim=-1)[..., 1:]               # self (distance 0) dropped
-
-
 class conv_in_ordinal(nn.Module):
     """ORDINAL SHAPE CONTEXT over the whole map: the input encoder.
 
-    For line i, every other line j is ranked by Graff(1,3) distance.
+    For line i, every other line j is ranked by FOOT-POINT distance |q_j - q_i| (q = perpendicular foot from the
+    cloud's centre; a ranking needs no scale) and the ranks are cut into 5 quantile shells (rank edges 4, 16, 64, 256, 512
+    of 512).  Per pair, the three sign-invariant angles theta = arccos|c| of c = (d_i.d_j, d_i.u, d_j.u), u = unit (q_j - q_i).
+    Per shell, for each angle (ROTARY harmonics):
+        shell means of cos 2k theta = T_k(2a - 1) and sin 2k theta = sin 2theta U_{k-1}(2a - 1), a = c^2, k = 1..4     24
+    24 x 5 shells = 120, + per line |q_i| / max_j |q_j| (how far out the line sits in its map, 0 = core, 1 = farthest) = 121
+    -> MLP 121 -> 256 -> 256 -> 128.  Exactly Sim(3)- and sign-invariant.
+    Semantic3D (rotation x2, 50% sign flips, top-200, 2 seeds, 2026-12-04; research/pluckernet/spn_variants.py): 8 shells cos only
+    (ordinal_f8) 24.4; 8 shells + sin 24.63; 5 shells 24.81; 5 shells + |q|/max 25.25 (PlueckerNet, fair: 24.8).  With 5 coarse
+    shells |q|/max carries the rough position the 8 fine far shells used to (+0.44; +0.12 with 8 shells).  Harmonics / pooling
+    (same setting, research/pluckernet/enc_ablate.py): K 4 25.13 = K 8 25.10 > K 12 24.85; mean pooling > mean+max 24.33 > max 18.8.
     """
-    
+
     DEN = 512
-    NUMS = (1, 4, 16, 64, 128, 256, 384, 512)
+    NUMS = (4, 16, 64, 256, 512)
+    K = 4                                                           # harmonics per angle (Ruey 2026-12-04: "we can use 4 for now")
+    HIDDEN = 256
 
     def __init__(self, out_channel: int):
         super().__init__()
-        self.mlp_node = MLP([6 * len(self.NUMS), 2 * out_channel, 2 * out_channel, out_channel])
+        self.mlp_node = MLP([2 * 3 * self.K * len(self.NUMS) + 1, self.HIDDEN, self.HIDDEN, out_channel])
 
     @staticmethod
     @torch._dynamo.disable
@@ -85,23 +89,38 @@ class conv_in_ordinal(nn.Module):
         return out
 
     def forward(self, raw):
+        with torch.autocast("cuda", enabled=False):                # geometry, ordering and features in fp32
+            feats = self._features(raw.float())
+        return self.mlp_node(feats)
+
+    def _features(self, raw):
         d, q = line_offsets(raw)                                    # (B,3,N)
         B, _, N = q.shape
-        order = graff_order(d, q)                                   # (B,N,N-1)
-        dT, qT = d.transpose(1, 2), q.transpose(1, 2)               # (B,N,3)
+        qT = q.transpose(1, 2)
+        order = torch.cdist(qT, qT).argsort(dim=-1)[..., 1:]        # (B,N,N-1), self dropped
         base = torch.arange(B, device=q.device).view(-1, 1, 1) * N
-        dF, qF = dT.reshape(B * N, 3), qT.reshape(B * N, 3)
-        di, qi = dT.unsqueeze(2), qT.unsqueeze(2)
+        dF, qF = d.transpose(1, 2).reshape(B * N, 3), qT.reshape(B * N, 3)
+        di, qi = dF.view(B, N, 1, 3), qF.view(B, N, 1, 3)
         feats = []
         for lo, hi in self._shells(N):
             # flat gather: dT[b, idx] advanced indexing trips an inductor assertion under dynamic=True (torch 2.6)
             flat = (order[..., lo - 1:hi] + base).reshape(-1)
             dj, qj = dF[flat].view(B, N, -1, 3), qF[flat].view(B, N, -1, 3)     # (B,N,w,3)
             u = F.normalize(qj - qi, dim=-1)
-            a = torch.stack([(di * dj).sum(-1) ** 2, (di * u).sum(-1) ** 2, (dj * u).sum(-1) ** 2], 1)   # (B,3,N,w)
-            sd, mu = torch.std_mean(a, dim=-1, correction=0)
-            feats += [mu, sd]
-        return self.mlp_node(torch.cat(feats, 1))                   # (B,48,N) -> (B,C,N)
+            c = torch.stack([(di * dj).sum(-1), (di * u).sum(-1), (dj * u).sum(-1)], 1)   # (B,3,N,w), signed
+            a = (c * c).clamp(0, 1)
+            x = 2 * a - 1                                           # cos 2 theta
+            s2 = 2 * (a * (1 - a)).clamp_min(0).sqrt()              # sin 2 theta >= 0 (theta = arccos|c| in [0, pi/2])
+            # Chebyshev recurrences (a complex-rotation form, 5% faster eager, trips torch.compile dynamic=True: inductor CantSplit)
+            t0, t1 = torch.ones_like(x), x                          # T_k(cos 2th) = cos 2k th
+            u0, u1 = torch.ones_like(x), 2 * x                      # U_{k-1}: sin 2k th = sin 2th U_{k-1}(cos 2th)
+            for _ in range(self.K):
+                feats.append(t1.mean(-1)); feats.append((s2 * u0).mean(-1))
+                t0, t1 = t1, 2 * x * t1 - t0
+                u0, u1 = u1, 2 * x * u1 - u0
+        r = q.norm(dim=1)                                           # (B,N) |q_i|
+        feats.append((r / r.max(-1, keepdim=True).values.clamp_min(1e-30)).unsqueeze(1))
+        return torch.cat(feats, 1)                                  # (B,121,N)
 
 
 def attention(query, key, value):
@@ -198,18 +217,23 @@ class ScalePluckerNet(nn.Module):
 
     def forward(self, plucker1, plucker2):
         """plucker1 (B,N1,6), plucker2 (B,N2,6), rows [m; d] -> the matching plan P (B,N1,N2)."""
-        f1, f2, r, c = self.FeatureExtractor(plucker1.transpose(-2, -1), plucker2.transpose(-2, -1))
-        f1 = F.normalize(f1.transpose(-2, -1), p=2, dim=-1)
-        f2 = F.normalize(f2.transpose(-2, -1), p=2, dim=-1)
-        return sinkhorn(pairwiseL2Dist(f1, f2), r.squeeze(1), c.squeeze(1))
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=plucker1.is_cuda):
+            f1, f2, r, c = self.FeatureExtractor(plucker1.transpose(-2, -1), plucker2.transpose(-2, -1))
+        f1 = F.normalize(f1.float().transpose(-2, -1), p=2, dim=-1)              # cost + Sinkhorn in fp32
+        f2 = F.normalize(f2.float().transpose(-2, -1), p=2, dim=-1)
+        return sinkhorn(pairwiseL2Dist(f1, f2), r.float().squeeze(1), c.float().squeeze(1))
+
+
+ENCODER = 'ordinal_r5k4'                                           # the checkpoint-config tag of this architecture
 
 
 def load_matcher(ckpt, device='cpu'):
-    """ScalePluckerNet with a checkpoint's weights, in eval mode. """
+    """ScalePluckerNet with a checkpoint's weights, in eval mode.  Strict: a checkpoint of any other architecture
+    (v102 and earlier, the ~/spn-feat A/B runs) is refused rather than loaded into the wrong layers."""
     state = torch.load(ckpt, weights_only=False, map_location='cpu')
     cfg = dict(state.get('config') or {})
-    if cfg.get('encoder', 'ordinal_q') != 'ordinal_q_wide' or int(cfg.get('attn_heads', HEADS)) != HEADS:
-        raise ValueError(f'{ckpt}: not the shipped architecture (config {cfg})')
+    if cfg.get('encoder') != ENCODER or int(cfg.get('attn_heads', HEADS)) != HEADS:
+        raise ValueError(f'{ckpt}: not a ScalePluckerNet ({ENCODER}) checkpoint (config {cfg})')
     model = ScalePluckerNet()
     model.load_state_dict(state.get('state_dict', state))       # strict
     return model.to(device).eval()

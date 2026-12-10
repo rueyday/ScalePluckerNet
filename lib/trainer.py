@@ -16,7 +16,7 @@ import numpy as np
 import torch
 
 from lib.loss import plan_bce
-from lib.model import HEADS, LAYERS, WIDTH, ScalePluckerNet
+from lib.model import ENCODER, HEADS, LAYERS, WIDTH, ScalePluckerNet
 
 
 class _Writer:
@@ -65,7 +65,7 @@ class Trainer:
                 self.optimizer, T_0=args.epochs + 1, T_mult=1, eta_min=1e-6)
         self.start_epoch, self.best_val, self.best_val_epoch = 0, -np.inf, -1
         # the architecture keys let load_matcher refuse a checkpoint of any other architecture
-        self.config = dict(vars(args), encoder='ordinal_q_wide', net_nchannel=WIDTH, GNN_layers=LAYERS, attn_heads=HEADS)
+        self.config = dict(vars(args), encoder=ENCODER, net_nchannel=WIDTH, GNN_layers=LAYERS, attn_heads=HEADS)
         self.dir = os.path.join(args.out_dir, args.dataset, args.name)
         os.makedirs(self.dir, exist_ok=True)
         with open(os.path.join(self.dir, 'config.json'), 'w') as f:

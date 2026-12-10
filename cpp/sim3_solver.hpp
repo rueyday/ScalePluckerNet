@@ -46,6 +46,7 @@ struct Options {
     uint64_t seed = 0;
     int refit_iters = 3;
     double sx_max = 1e3;
+    int polish_iters = 3;    // alternating steps on each hypothesis's own 2 lines, before the selection
 };
 
 struct Pose {
@@ -436,18 +437,26 @@ Pose solve_sim3(const double* p_q, int nq, const double* p_r, int nr, const P* p
     const int NS = (int)T0.size();
     if (NS == 0) return out;
 
-    // two rotation hypotheses per sample (all Procrustes first, then all flips, as in the lib),
-    // then (t, s) for each; non-finite ones dropped
+    // rotation hypotheses per sample (all of one kind before the next, as in the lib): Kabsch on (d1, d2) and on
+    // (d1, -d2) -> (d1', d2'), each with its 180-deg twin about the reference common normal; then (t, s) for each,
+    // non-finite ones dropped; then each refined by polish_iters alternating steps on its own 2 lines
     vector<M3> Rh; vector<V3> th; vector<double> sh;
-    Rh.reserve(2 * NS); th.reserve(2 * NS); sh.reserve(2 * NS);
-    vector<M3> R0(NS);
-    for (int n = 0; n < NS; ++n) R0[n] = procrustes2(dqv[T0[n]].data(), dqv[T1[n]].data(), drv[T0[n]].data(), drv[T1[n]].data());
-    for (int pass = 0; pass < 2; ++pass)
+    Rh.reserve(4 * NS); th.reserve(4 * NS); sh.reserve(4 * NS);
+    vector<M3> Rpp(NS), Rpm(NS);
+    for (int n = 0; n < NS; ++n) {
+        const double* qa = dqv[T0[n]].data(); const double* qb = dqv[T1[n]].data();
+        const double* ra = drv[T0[n]].data(); const double* rb = drv[T1[n]].data();
+        const double qbn[3] = {-qb[0], -qb[1], -qb[2]};
+        Rpp[n] = procrustes2(qa, qb, ra, rb);
+        Rpm[n] = procrustes2(qa, qbn, ra, rb);
+    }
+    vector<V3> pdq(2), pfq(2), pdr(2), pfr(2);
+    for (int pass = 0; pass < 4; ++pass)
         for (int n = 0; n < NS; ++n) {
             const int a = T0[n], b = T1[n];
-            M3 R = R0[n];
-            if (pass == 1) {                                     // 180 deg about reference line 1: (2 a a^T - I) R0
-                const V3& e = drv[a];
+            M3 R = pass < 2 ? Rpp[n] : Rpm[n];
+            if (pass % 2 == 1) {                                 // 180 deg about the common normal: (2 e e^T - I) R
+                const V3 e = drv[a].cross(drv[b]).normalized();
                 R = (2.0 * e * e.transpose() - M3::Identity()) * R;
             }
             const double* dq[2] = {dqv[a].data(), dqv[b].data()};
@@ -457,7 +466,18 @@ Pose solve_sim3(const double* p_q, int nq, const double* p_r, int nr, const P* p
             double t[3], s;
             solve_ts(dq, mqp, dr, mrp, R, t, s);
             if (!(std::isfinite(t[0]) && std::isfinite(t[1]) && std::isfinite(t[2]) && std::isfinite(s))) continue;
-            Rh.push_back(R); th.emplace_back(t[0], t[1], t[2]); sh.push_back(s);
+            V3 tv(t[0], t[1], t[2]);
+            if (o.polish_iters > 0) {
+                const int ab[2] = {a, b};
+                for (int l = 0; l < 2; ++l) {
+                    const int k = ab[l];
+                    pdq[l] = V3(C.dq[0][k], C.dq[1][k], C.dq[2][k]); pfq[l] = V3(C.fq[0][k], C.fq[1][k], C.fq[2][k]);
+                    pdr[l] = V3(C.dr[0][k], C.dr[1][k], C.dr[2][k]); pfr[l] = V3(C.fr[0][k], C.fr[1][k], C.fr[2][k]);
+                }
+                for (int it = 0; it < o.polish_iters; ++it)
+                    if (!alternation_step(pdq, pfq, pdr, pfr, R, tv, s, o.sx_max)) break;
+            }
+            Rh.push_back(R); th.push_back(tv); sh.push_back(s);
         }
     if (Rh.empty()) return out;
 
