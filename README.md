@@ -21,19 +21,20 @@ lines [m; d] -> ordinal shape-context encoder -> 12 self/cross attention layers 
              -> L2 descriptors + matchability marginals -> balanced Sinkhorn OT (mu 0.1, 30 iterations) -> P
 ```
 
-**Encoder (ordinal shape context; tag `ordinal_r5k4`, shipped 2026-12-04).** Every line gets its unit direction `d` and its foot point
+**Encoder (ordinal shape context; tag `ordinal_r4k4`, 4 shells since 2026-12-11).** Every line gets its unit direction `d` and its foot point
 `q`, the perpendicular offset from the cloud's least-squares centre (the point closest to all lines, which moves with
 the map under Sim(3)). For line `i`, every other line is ranked by foot-point distance `|q_j - q_i|` (a ranking needs
-no scale), and the ranking is cut into 5 quantile shells (rank edges 4, 16, 64, 256, 512 of 512). Per pair
+no scale), and the ranking is cut into 4 quantile shells (rank edges 8, 32, 128, 512 of 512). Per pair
 `(i, j)`, with `u` the unit direction of `q_j - q_i`: the angles `theta = arccos|c|` of `(d_i, d_j)`, `(d_i, u)`, `(d_j, u)`. Per shell:
-the means of `cos 2k theta` and `sin 2k theta`, k = 1..4, for each angle (24) -> 24 x 5 = 120, plus per line `|q_i| / max_j |q_j|`
-(how far out the line sits in its map) = 121 inputs -> MLP 121 -> 256 -> 256 -> 128. Only an ORDER, sign-invariant angles and a
+the means of `cos 2k theta` and `sin 2k theta`, k = 1..4, for each angle (24) -> 24 x 4 = 96, plus per line `|q_i| / max_j |q_j|`
+(how far out the line sits in its map) = 97 inputs -> MLP 97 -> 256 -> 256 -> 128. Only an ORDER, sign-invariant angles and a
 ratio of distances reach the network, so it is exactly invariant to Sim(3) and to each line's Plücker sign, and quantile shells
 describe the same share of a 150-line query and a 4000-line reference.
 The networks run under bf16 autocast on CUDA; geometry, the ordering, the matching cost and Sinkhorn stay fp32. This is
-the only architecture in main. Its checkpoint is `v150_fsp13_r5k4` (from scratch on fsp13, 200 epochs; settled real cells
-strict / rot<5 526 / 660 of 1474 vs v124 526 / 647, a tie). On the same recipe 8 shells (v153), 4 shells (v156, through epoch 140) and 8 attention
-layers (v154) all trailed it. The previous encoder `ordinal_f8` (8 shells, cos only, 192 inputs; shipped checkpoint v124)
+the only architecture in main. Its checkpoint is `v156_fsp13_r4k4` epoch 200 (from scratch on fsp13, 200 epochs). Shell count
+does not matter on the real cells: with the solver tuned per encoder, 4 shells ties 5 shells (`v150_fsp13_r5k4`, same recipe;
+held-out strict 273 vs 266, all 1474 settled pairs 511 vs 524, both n.s.), so the smaller one is kept; 8 shells (v153) and
+8 attention layers (v154) trailed. The 5-shell encoder (`ordinal_r5k4`, v150) runs with `~/spn-r5k4/lib/model.py`. The previous encoder `ordinal_f8` (8 shells, cos only, 192 inputs; shipped checkpoint v124)
 runs with `~/spn-f8/lib/model.py`; `load_matcher` refuses every other checkpoint. The previous
 encoder (`ordinal_f4t`, K 4 + joint terms + triple product, 216 inputs; v113-v121, v117) was dropped as over-engineered
 (it did not prove itself on the real cells); its checkpoints need that model code.

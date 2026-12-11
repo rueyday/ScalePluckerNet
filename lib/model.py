@@ -4,8 +4,10 @@
                  -> L2 descriptors + matchability marginals -> balanced Sinkhorn OT -> P (N1 x N2)
 
 The networks run under bf16 autocast on CUDA; geometry, neighbour ordering, the matching cost and Sinkhorn are always
-fp32.  One architecture (tag 'ordinal_r5k4': 5 shells + rotary harmonics K 4 + |q|/max; SHIPPED 2026-12-04, Ruey: "Ship the candidate
-encoder", then "we can use 4 for now"; 'ordinal_r5q' = the same with K 8, 17:10-19:00 that day); load_matcher refuses any other checkpoint.
+fp32.  One architecture (tag 'ordinal_r4k4': 4 shells + rotary harmonics K 4 + |q|/max; 4 shells since 2026-12-11, Ruey: "If they tie, I would
+go with 4 because it's smaller"; checkpoint v156_fsp13_r4k4 ep200); load_matcher refuses any other checkpoint.
+Previous: 'ordinal_r5k4' (5 shells 4,16,64,256,512, 121 inputs; 2026-12-04 .. 12-11, checkpoint v150) runs with ~/spn-r5k4/lib/model.py --
+on the settled cells 4 vs 5 shells tie after per-encoder solver tuning (evaluation/solver_tune_shells/).
 Previous encoders: 'ordinal_f8' (8 shells, cos harmonics only; v123-v147, shipped v124) runs with ~/spn-f8/lib/model.py (main's
 copy before the swap: ~/spn-f8/lib/model_main_ordinal_f8_2026-12-04.py); 'ordinal_f4t' (v113-v121, v117) lives in ~/spn-f4t.
 """
@@ -55,20 +57,23 @@ class conv_in_ordinal(nn.Module):
     """ORDINAL SHAPE CONTEXT over the whole map: the input encoder.
 
     For line i, every other line j is ranked by FOOT-POINT distance |q_j - q_i| (q = perpendicular foot from the
-    cloud's centre; a ranking needs no scale) and the ranks are cut into 5 quantile shells (rank edges 4, 16, 64, 256, 512
+    cloud's centre; a ranking needs no scale) and the ranks are cut into 4 quantile shells (rank edges 8, 32, 128, 512
     of 512).  Per pair, the three sign-invariant angles theta = arccos|c| of c = (d_i.d_j, d_i.u, d_j.u), u = unit (q_j - q_i).
     Per shell, for each angle (ROTARY harmonics):
         shell means of cos 2k theta = T_k(2a - 1) and sin 2k theta = sin 2theta U_{k-1}(2a - 1), a = c^2, k = 1..4     24
-    24 x 5 shells = 120, + per line |q_i| / max_j |q_j| (how far out the line sits in its map, 0 = core, 1 = farthest) = 121
-    -> MLP 121 -> 256 -> 256 -> 128.  Exactly Sim(3)- and sign-invariant.
+    24 x 4 shells = 96, + per line |q_i| / max_j |q_j| (how far out the line sits in its map, 0 = core, 1 = farthest) = 97
+    -> MLP 97 -> 256 -> 256 -> 128.  Exactly Sim(3)- and sign-invariant.
     Semantic3D (rotation x2, 50% sign flips, top-200, 2 seeds, 2026-12-04; research/pluckernet/spn_variants.py): 8 shells cos only
     (ordinal_f8) 24.4; 8 shells + sin 24.63; 5 shells 24.81; 5 shells + |q|/max 25.25 (PlueckerNet, fair: 24.8).  With 5 coarse
     shells |q|/max carries the rough position the 8 fine far shells used to (+0.44; +0.12 with 8 shells).  Harmonics / pooling
     (same setting, research/pluckernet/enc_ablate.py): K 4 25.13 = K 8 25.10 > K 12 24.85; mean pooling > mean+max 24.33 > max 18.8.
+    Real cells (fsp13 from scratch, 200 epochs, solver tuned per encoder, evaluation/solver_tune_shells/): 4 shells (v156) = 5 shells
+    (v150), held-out strict 273 vs 266 (p .56), all settled pairs 511 vs 524 (p .39); 8 shells (v153, untuned) 199 vs v150 220 on the
+    ScanNet++ tune half. 4 shells kept as the smaller of the tie.
     """
 
     DEN = 512
-    NUMS = (4, 16, 64, 256, 512)
+    NUMS = (8, 32, 128, 512)
     K = 4                                                           # harmonics per angle (Ruey 2026-12-04: "we can use 4 for now")
     HIDDEN = 256
 
@@ -120,7 +125,7 @@ class conv_in_ordinal(nn.Module):
                 u0, u1 = u1, 2 * x * u1 - u0
         r = q.norm(dim=1)                                           # (B,N) |q_i|
         feats.append((r / r.max(-1, keepdim=True).values.clamp_min(1e-30)).unsqueeze(1))
-        return torch.cat(feats, 1)                                  # (B,121,N)
+        return torch.cat(feats, 1)                                  # (B,97,N)
 
 
 def attention(query, key, value):
@@ -224,7 +229,7 @@ class ScalePluckerNet(nn.Module):
         return sinkhorn(pairwiseL2Dist(f1, f2), r.float().squeeze(1), c.float().squeeze(1))
 
 
-ENCODER = 'ordinal_r5k4'                                           # the checkpoint-config tag of this architecture
+ENCODER = 'ordinal_r4k4'                                           # the checkpoint-config tag of this architecture
 
 
 def load_matcher(ckpt, device='cpu'):

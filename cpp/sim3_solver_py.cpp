@@ -12,14 +12,14 @@ using Samples = py::array_t<int64_t, py::array::c_style | py::array::forcecast>;
 template <typename Prob>
 static py::tuple solve(Lines p_q, Lines p_r, py::array_t<Prob, py::array::c_style> prob, int topk, int nsamp,
                        double proj_thresh, double skew_min, uint64_t seed, int refit_iters, double sx_max,
-                       int polish_iters, py::object samples) {
+                       py::object samples) {
     if (p_q.ndim() != 2 || p_q.shape(1) != 6 || p_r.ndim() != 2 || p_r.shape(1) != 6)
         throw std::invalid_argument("p_q, p_r must be (n, 6) [m; d]");
     if (prob.ndim() != 2 || prob.shape(0) != p_r.shape(0) || prob.shape(1) != p_q.shape(0))
         throw std::invalid_argument("prob must be (len(p_r), len(p_q))");
     sim3::Options o;
     o.topk = topk; o.nsamp = nsamp; o.proj_thresh = proj_thresh; o.skew_min = skew_min; o.seed = seed;
-    o.refit_iters = refit_iters; o.sx_max = sx_max; o.polish_iters = polish_iters;
+    o.refit_iters = refit_iters; o.sx_max = sx_max;
     Samples T;
     const int64_t* Tp = nullptr;
     if (!samples.is_none()) {
@@ -40,7 +40,7 @@ static py::tuple solve(Lines p_q, Lines p_r, py::array_t<Prob, py::array::c_styl
 
 #define SIM3_ARGS py::arg("p_q"), py::arg("p_r"), py::arg("prob"), py::arg("topk") = 300, \
     py::arg("nsamp") = 3000, py::arg("proj_thresh") = 1.984, py::arg("skew_min") = 0.3, py::arg("seed") = 0, \
-    py::arg("refit_iters") = 3, py::arg("sx_max") = 1e3, py::arg("polish_iters") = 3, py::arg("samples") = py::none()
+    py::arg("refit_iters") = 3, py::arg("sx_max") = 1e3, py::arg("samples") = py::none()
 
 PYBIND11_MODULE(_sim3_solver_cpp, m) {
     m.doc() = "C++ port of lib/sim3_solver.py::solve_sim3";

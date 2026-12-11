@@ -33,6 +33,16 @@ def _overlap(R, t, s, dq, fq, Yr):
     Yq = _basis(*_transform(dq, fq, R, t, s))                  # (H, K, 4, 2)
     return ((np.swapaxes(Yq, -1, -2) @ Yr) ** 2).sum((-2, -1))
 
+def _pair_cost(dq, fq, dr, fr, R, t, s):
+    """2-line G(2,4) projection cost sum_l ||Pq_l - Pr_l||_F^2 = sum_l (4 - 2 overlap_l) for N hypotheses, each on its
+    own 2 lines: dq, fq, dr, fr (N, 2, 3), R (N, 3, 3), t (N, 3), s (N,) -> (N,)."""
+    Rt = np.swapaxes(R, 1, 2)
+    v = dq @ Rt
+    p = s[:, None, None] * (fq @ Rt) + t[:, None, :]
+    p = p - v * (v * p).sum(-1, keepdims=True)
+    ov = (np.swapaxes(_basis(v, p), -1, -2) @ _basis(dr, fr)) ** 2
+    return (4.0 - 2.0 * ov.sum((-2, -1))).sum(-1)
+
 def _procrustes(Dq, Dr):
     """Rotations best mapping directions Dq onto Dr (Kabsch): (NS, L, 3) -> (NS, 3, 3)."""
     U, _, Vt = np.linalg.svd(np.einsum('nli,nlj->nij', Dr, Dq))
@@ -137,7 +147,7 @@ def _refit(dq, fq, dr, fr, Yr, R, t, s, thr, iters, sx_max):
     return R, t, float(s)
 
 def solve_sim3(p_q, p_r, prob, topk=300, nsamp=3000, proj_thresh=1.984,
-               skew_min=0.3, seed=0, refit_iters=3, sx_max=1e3, polish_iters=3):
+               skew_min=0.3, seed=0, refit_iters=3, sx_max=1e3):
     """Sim(3) estimate (R, t, s) from a matcher probability matrix, in the caller's frame."""
     # candidate correspondences = the top-k scores, sorted by index
     k = min(topk, prob.size)
@@ -156,9 +166,11 @@ def solve_sim3(p_q, p_r, prob, topk=300, nsamp=3000, proj_thresh=1.984,
     if len(T) == 0:
         return np.eye(3), np.zeros(3), 1.0
 
-    # rotation hypotheses per sample: Kabsch on (d1, d2) and on (d1, -d2) -> (d1', d2') (both relative segment signs),
-    # each with its 180-deg twin about the reference lines' common normal (it maps each line onto itself, reversed);
-    # then (t, s) for each; non-finite ones dropped
+    # rotation hypotheses per sample: two sign families, Kabsch on (d1, d2) (family P) and on (d1, -d2) (family M)
+    # -> (d1', d2'), each with its 180-deg twin about the reference lines' common normal (it maps each line onto itself,
+    # reversed); then (t, s) for each.  A 2-line Sim(3) has exactly two solutions (a pose and its twin) in the family
+    # whose relative sign fits, both families fit at 90 deg; the family is chosen by its better 2-line G(2,4) fit
+    # (min over its twins; P on ties), not by sign(d1.d2), which is noise near 90 deg.  Non-finite ones dropped.
     D = dq[T]
     Rpp = _procrustes(D, dr[T])
     Rpm = _procrustes(D * np.array([1.0, -1.0])[None, :, None], dr[T])
@@ -169,18 +181,13 @@ def solve_sim3(p_q, p_r, prob, topk=300, nsamp=3000, proj_thresh=1.984,
     TT = np.concatenate([T, T, T, T])
     t, s = _solve_ts(dq[TT], mq[TT], dr[TT], mr[TT], R)
     ok = np.isfinite(t).all(1) & np.isfinite(s)
-    R, t, s, TT = R[ok], t[ok], s[ok], TT[ok]
+    cost = np.where(ok, _pair_cost(dq[TT], fq[TT], dr[TT], fr[TT], R, np.where(ok[:, None], t, 0.0),
+                                   np.where(ok, s, 1.0)), np.inf).reshape(4, -1)
+    fam_m = np.minimum(cost[2], cost[3]) < np.minimum(cost[0], cost[1])        # True -> family M
+    ok &= np.concatenate([~fam_m, ~fam_m, fam_m, fam_m])
+    R, t, s = R[ok], t[ok], s[ok]
     if len(R) == 0:
         return np.eye(3), np.zeros(3), 1.0
-    # each hypothesis refined by `polish_iters` alternating steps on its own 2 lines (a degenerate step freezes it)
-    live = np.ones(len(R), bool)
-    for _ in range(polish_iters):
-        i = np.flatnonzero(live)
-        if len(i) == 0:
-            break
-        Rn, tn, sn, good = _alternation_step_batch(dq[TT[i]], fq[TT[i]], dr[TT[i]], fr[TT[i]], R[i], t[i], s[i], sx_max)
-        R[i[good]], t[i[good]], s[i[good]] = Rn[good], tn[good], sn[good]
-        live[i[~good]] = False
 
     #  most G(2,4) inliers wins;  5. refit it on its inliers
     Yr = _basis(dr, fr)

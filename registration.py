@@ -46,18 +46,17 @@ CELL_PRESET = {'ScanNet++': 'scannetpp', 'space_cad': 'space_cad', 'space_flash_
 
 
 def solve_sim3(p_q, p_r, prob, topk=300, nsamp=3000, proj_thresh=1.984,
-               skew_min=0.3, seed=0, refit_iters=3, sx_max=1e3, polish_iters=3):
+               skew_min=0.3, seed=0, refit_iters=3, sx_max=1e3):
     """lib.sim3_solver.solve_sim3, run in C++ when the extension is built. The samples are drawn here
     with numpy exactly as the numpy solver draws them, so both backends return the same pose."""
     if _sim3_solver_cpp is None:
-        return sim3_solver.solve_sim3(p_q, p_r, prob, topk, nsamp, proj_thresh, skew_min, seed, refit_iters, sx_max,
-                                      polish_iters)
+        return sim3_solver.solve_sim3(p_q, p_r, prob, topk, nsamp, proj_thresh, skew_min, seed, refit_iters, sx_max)
     prob = np.ascontiguousarray(prob)
     if prob.dtype not in (np.float32, np.float64):
         prob = prob.astype(np.float64)
     T = np.random.default_rng(seed).integers(0, min(topk, prob.size), (nsamp, 2))
     return _sim3_solver_cpp.solve_sim3(p_q, p_r, prob, topk=topk, proj_thresh=proj_thresh, skew_min=skew_min,
-                                       refit_iters=refit_iters, sx_max=sx_max, polish_iters=polish_iters,
+                                       refit_iters=refit_iters, sx_max=sx_max,
                                        samples=T)
 
 

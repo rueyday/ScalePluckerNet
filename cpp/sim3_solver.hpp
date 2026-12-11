@@ -33,6 +33,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <type_traits>
 #include <vector>
 
@@ -46,7 +47,6 @@ struct Options {
     uint64_t seed = 0;
     int refit_iters = 3;
     double sx_max = 1e3;
-    int polish_iters = 3;    // alternating steps on each hypothesis's own 2 lines, before the selection
 };
 
 struct Pose {
@@ -437,11 +437,12 @@ Pose solve_sim3(const double* p_q, int nq, const double* p_r, int nr, const P* p
     const int NS = (int)T0.size();
     if (NS == 0) return out;
 
-    // rotation hypotheses per sample (all of one kind before the next, as in the lib): Kabsch on (d1, d2) and on
-    // (d1, -d2) -> (d1', d2'), each with its 180-deg twin about the reference common normal; then (t, s) for each,
-    // non-finite ones dropped; then each refined by polish_iters alternating steps on its own 2 lines
+    // rotation hypotheses per sample (all of one kind before the next, as in the lib): two sign families, Kabsch on
+    // (d1, d2) (P) and on (d1, -d2) (M) -> (d1', d2'), each with its 180-deg twin about the reference common normal;
+    // (t, s) for each; per sample the family with the better 2-line G(2,4) fit (min cost over its twins, P on ties)
+    // is kept; non-finite ones dropped. No refinement on the 2 lines: the closed form is already their optimum.
     vector<M3> Rh; vector<V3> th; vector<double> sh;
-    Rh.reserve(4 * NS); th.reserve(4 * NS); sh.reserve(4 * NS);
+    Rh.reserve(2 * NS); th.reserve(2 * NS); sh.reserve(2 * NS);
     vector<M3> Rpp(NS), Rpm(NS);
     for (int n = 0; n < NS; ++n) {
         const double* qa = dqv[T0[n]].data(); const double* qb = dqv[T1[n]].data();
@@ -450,9 +451,11 @@ Pose solve_sim3(const double* p_q, int nq, const double* p_r, int nr, const P* p
         Rpp[n] = procrustes2(qa, qb, ra, rb);
         Rpm[n] = procrustes2(qa, qbn, ra, rb);
     }
-    vector<V3> pdq(2), pfq(2), pdr(2), pfr(2);
+    vector<M3> R4(4 * (size_t)NS); vector<V3> t4(4 * (size_t)NS); vector<double> s4(4 * (size_t)NS), c4(4 * (size_t)NS);
+    vector<char> f4(4 * (size_t)NS);
     for (int pass = 0; pass < 4; ++pass)
         for (int n = 0; n < NS; ++n) {
+            const size_t h = (size_t)pass * NS + n;
             const int a = T0[n], b = T1[n];
             M3 R = pass < 2 ? Rpp[n] : Rpm[n];
             if (pass % 2 == 1) {                                 // 180 deg about the common normal: (2 e e^T - I) R
@@ -465,19 +468,34 @@ Pose solve_sim3(const double* p_q, int nq, const double* p_r, int nr, const P* p
             const double* mrp[2] = {mr[a].data(), mr[b].data()};
             double t[3], s;
             solve_ts(dq, mqp, dr, mrp, R, t, s);
-            if (!(std::isfinite(t[0]) && std::isfinite(t[1]) && std::isfinite(t[2]) && std::isfinite(s))) continue;
-            V3 tv(t[0], t[1], t[2]);
-            if (o.polish_iters > 0) {
+            R4[h] = R; t4[h] = V3(t[0], t[1], t[2]); s4[h] = s;
+            f4[h] = std::isfinite(t[0]) && std::isfinite(t[1]) && std::isfinite(t[2]) && std::isfinite(s);
+            double c = std::numeric_limits<double>::infinity();
+            if (f4[h]) {                                         // 2-line cost sum (4 - 2 overlap), as the lib
+                c = 0.0;
                 const int ab[2] = {a, b};
                 for (int l = 0; l < 2; ++l) {
                     const int k = ab[l];
-                    pdq[l] = V3(C.dq[0][k], C.dq[1][k], C.dq[2][k]); pfq[l] = V3(C.fq[0][k], C.fq[1][k], C.fq[2][k]);
-                    pdr[l] = V3(C.dr[0][k], C.dr[1][k], C.dr[2][k]); pfr[l] = V3(C.fr[0][k], C.fr[1][k], C.fr[2][k]);
+                    V3 dqk(C.dq[0][k], C.dq[1][k], C.dq[2][k]), fqk(C.fq[0][k], C.fq[1][k], C.fq[2][k]);
+                    V3 drk(C.dr[0][k], C.dr[1][k], C.dr[2][k]), frk(C.fr[0][k], C.fr[1][k], C.fr[2][k]);
+                    V3 v = R * dqk, p = s * (R * fqk) + t4[h];
+                    p -= v * v.dot(p);
+                    double ir = C.ir[k], np2 = 1.0 + p.squaredNorm();
+                    double ov = v.dot(drk) * v.dot(drk) + v.dot(frk) * v.dot(frk) * ir * ir +
+                                (p.dot(drk) * p.dot(drk) + (p.dot(frk) + 1.0) * (p.dot(frk) + 1.0) * ir * ir) / np2;
+                    c += 4.0 - 2.0 * ov;
                 }
-                for (int it = 0; it < o.polish_iters; ++it)
-                    if (!alternation_step(pdq, pfq, pdr, pfr, R, tv, s, o.sx_max)) break;
             }
-            Rh.push_back(R); th.push_back(tv); sh.push_back(s);
+            c4[h] = c;
+        }
+    vector<char> famM(NS);
+    for (int n = 0; n < NS; ++n)
+        famM[n] = std::min(c4[2 * (size_t)NS + n], c4[3 * (size_t)NS + n]) < std::min(c4[n], c4[(size_t)NS + n]);
+    for (int pass = 0; pass < 4; ++pass)
+        for (int n = 0; n < NS; ++n) {
+            const size_t h = (size_t)pass * NS + n;
+            if (!f4[h] || famM[n] != (pass >= 2)) continue;
+            Rh.push_back(R4[h]); th.push_back(t4[h]); sh.push_back(s4[h]);
         }
     if (Rh.empty()) return out;
 
