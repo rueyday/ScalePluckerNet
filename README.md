@@ -62,7 +62,7 @@ solver additionally needs Eigen, CMake and pybind11 (optional).
 ```
 registration.py        END-TO-END: two line maps -> matcher -> Sim(3) (R, t, s)
 lib/model.py           the matcher (one architecture) + load_matcher
-lib/sim3_solver.py     the Sim(3) estimator, numpy reference (frozen)
+lib/sim3_solver.py     the Sim(3) estimator, numpy reference (final 2026-12-17)
 cpp/                   the same estimator in C++ (header-only, Eigen) + its pybind11 module
 lib/{dataloader,loss,trainer}.py   training
 train.py               training entry point (defaults = the shipped recipe)
@@ -81,36 +81,57 @@ Each map is an `(N, 6)` Plücker line cloud `[m; d]`; the result maps the query 
 `x_ref = s R x_query + t`. The pipeline: uniform sample of 4000 lines (the training cap; the inference limit: ~100 ms per pair on
 the RTX 5090) ->
 matcher -> solver. This repo works in Plücker coordinates only: converting segments is map preparation, in the parent
-repo's `tools/line_prep.py`. Lines are not merged (dropped 2026-10-30); the cap samples the raw segments uniformly.
+repo's `data_prep/common/line_prep.py`. Lines are not merged (dropped 2026-10-30); the cap samples the raw segments uniformly.
 
 ```python
 from registration import load_matcher, register, solve_sim3
 model = load_matcher(ckpt, device)
-R, t, s = register(p_q, p_r, model, device)   # Plücker maps (N,6) [m; d]
+R, t, s = register(p_q, p_r, model, device, preset='scannetpp')   # Plücker maps (N,6) [m; d]
 R, t, s = solve_sim3(p_q, p_r, prob)        # the solver alone: Plücker (N,6) [m; d], prob (Nr, Nq)
+R, t, s, ok = solve_sim3(p_q, p_r, prob, certify=True)   # + the certificate (ok False = reject the pose)
 ```
 
-## The Sim(3) estimator (frozen 2026-10-29 -- only its defaults may still be tuned)
+`preset` picks the solver parameters per data type (`SOLVER_PRESETS`): topk 600 / nsamp 3000 everywhere, `proj_thresh`
+ScanNet++ 1.97, space 1.965, Spires 1.987 (`default` = 1.97). The command line prints the certificate too.
 
-`solve_sim3(p_q, p_r, prob, topk=300, nsamp=3000, proj_thresh=1.984, skew_min=0.3, seed=0,
-refit_iters=3, sx_max=1e3)`:
+## The Sim(3) estimator (FINAL 2026-12-17)
 
-1. candidate correspondences = the top-`topk` matcher scores;
-2. `nsamp` random 2-line samples; drop near-parallel pairs, `|d1 x d2| > skew_min` on both maps;
-3. per sample, the two exact solutions of a 2-line Sim(3): Kabsch with line 2's query direction sign-aligned
-   so that `d1.d2` has the same sign in both maps, plus its 180-degree turn about the reference lines'
-   common normal; then `(t, s)` by least squares on `m_r = s R m_q + t x (R d_q)`;
-4. the hypothesis with the most G(2,4) inliers wins (`||Yq^T Yr||_F^2 > proj_thresh`), counted with an
-   exact early exit;
-5. `refit_iters` closed-form alternating steps on the winner's inliers; a step stops if the scale is
-   degenerate (`Sx / L > sx_max`, which grows like `1/s^2` as the scale collapses).
+`solve_sim3(p_q, p_r, prob, topk=600, nsamp=3000, proj_thresh=1.97, rank_min=1e-3, seed=0, refit_iters=1, certify=False)`:
 
-No normalization, no scale prior, no clamp beyond `s in [1e-3, 1e3]`.
+1. candidate correspondences = the top-`topk` matcher scores (many-to-many);
+2. `nsamp` random 2-line samples, kept iff their constraint system has full rank on both maps: two lines give 8
+   constraints for Sim(3)'s 7 DOF, and the rank drops exactly when the lines are coplanar (parallel: the pose can slide
+   and spin along them; intersecting: a scaling about the meeting point fixes both, so the scale is free).
+   Test: `sigma_min(J) > rank_min ||J||_F` for the 12 x 7 constraint Jacobian J, lines in each map's own frame, so it
+   is unit-free;
+3. per sample, both sign families are solved -- Kabsch on (d1, d2) and on (d1, -d2), each plus its 180-degree
+   turn about the reference lines' common normal, `(t, s)` by least squares on `m_r = s R m_q + t x (R d_q)` --
+   and only the family with the better 2-line G(2,4) fit is kept (2 hypotheses per sample). A 2-line Sim(3) has
+   exactly two solutions, a pose and its twin, in the family whose relative sign fits; choosing it by fit rather
+   than by `sign(d1.d2)` matters because that sign is noise near 90 degrees, where Manhattan scenes put most samples;
+4. the hypothesis with the most G(2,4) inliers wins (`||Yq^T Yr||_F^2 > proj_thresh`, the first on ties), counted
+   with an exact early exit;
+5. refit on the winner's inliers: closed-form L2 (Kabsch on the sign-aligned directions, then `(t, s)` least squares
+   on the moments), then `refit_iters` exact alternating steps on the G(2,4) projection cost (closed-form blocks,
+   monotone on the cost, the true pose a fixed point).
+
+Steps 3-5 run in the REFERENCE FRAME: positions measured from the reference map's least-squares centre c (the point
+closest to all its lines) and divided by L = the median distance of its lines from c, so the threshold means the same
+at every scene size. c and L come from each map alone; the matcher input is untouched. No scale prior and no clamp:
+**every scale estimate (2-line, L2 refit, exact step) passes the same single check, s > 0**; a failing hypothesis is
+dropped and a failing refit step keeps the previous pose.
+
+**Certificate (`certify=True`).** sigma_min of the 7-DOF Sim(3) Jacobian over the final pose's inliers (reference
+frame, unit-free); `ok = sigma_min >= CERT_MIN` (2.1). Small means the inliers do not pin the pose down (parallel:
+slide / spin; coplanar or concurrent: scale free; too few) -- the classic degeneracy measure of ICP / LiDAR odometry,
+here for Sim(3) lines. Post-hoc: the pose is identical with or without it. On the real cells (v156, 11 seeds) it
+flags 2 of 2905 successful solves and 44% of the failures; it separates success from failure far better than the
+inlier count (AUC .93 vs .79).
 
 **Two backends, one result.** `lib/sim3_solver.py` is the readable numpy reference. `cpp/` is the
 optimized port, which `registration.solve_sim3` uses whenever the extension is built. It draws the
-samples with numpy exactly as the reference does, so the pose matches: same pose on all 810 ScanNet++
-pairs, **1.2 ms vs 110 ms per pair** single-threaded (~90x). It is the same algorithm: every speed-up
+samples with numpy exactly as the reference does, so the pose matches (600/600 real solves, pose and certificate);
+on the real cells ~13 ms vs ~100 ms per solve single-threaded. It is the same algorithm: every speed-up
 either skips work that provably cannot change the winner (exact early exit, a direction-only upper bound
 on the inlier count) or scores in float32 with a rounding guard that falls back to double whenever float
 could flip a comparison -- so the selected hypothesis is the double-precision one. The argument is in the
@@ -143,11 +164,11 @@ The trainer reads a split written by `synthetic_gen.py`, `dataset/<dataset>_trai
 memory-mapped copy it builds once; each epoch samples 32000 pairs of it), and validates on `dataset/<dataset>_valid/`.
 
 TensorBoard goes to `output/<dataset>/<run>/`; `WANDB=1` mirrors it to Weights & Biases (run id = md5 of the
-run name, so restarts and the parent repo's `tools/wandb_backfill.py` update the same run).
+run name, so restarts and the parent repo's `research/studies/wandb_backfill.py` update the same run).
 
 **Trainer validation (top-100 precision) is a monitor, not a selection rule.** It has disagreed with the real
 benchmarks many times; rank checkpoints by registration on the parent repo's cells
-(`tools/eval_matchers_real.py`).
+(`baselines/eval_matchers_real.py`).
 
 ## Plücker conventions
 
@@ -155,7 +176,6 @@ benchmarks many times; rank checkpoints by registration on the parent repo's cel
 `[d; m]`. Sim(3) law: `d' = R d`, `m' = s R m + t x d'`. Lines are sign-ambiguous (`[m; d] ~ [-m; -d]`). The
 **matcher** is invariant by construction (above). The **solver** never canonicalizes: foot points `d x m` and
 the G(2,4) projector are sign-invariant, the `(t, s)` solve sign-aligns each line to its reference
-(`sign((R d_q).d_r)`), and a 2-line sample proposes its two exact solutions: the relative sign of the two
-lines is observable without the pose (`d1.d2` keeps its sign under a rotation), and the remaining ambiguity is
-the 180-degree turn about the common normal, which maps each line onto itself reversed; the G(2,4) inlier count
-arbitrates.
+(`sign((R d_q).d_r)`), and a 2-line sample solves both relative signs (each with its 180-degree twin about the
+common normal, which maps each line onto itself reversed) and keeps the family that fits; the G(2,4) inlier count
+arbitrates between the samples.
