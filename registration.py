@@ -31,30 +31,30 @@ MAX_LINES = 4000      # lines per map, uniformly sampled above it (= the trainin
 
 # Per-cell solver presets: parameters only, the algorithm is the same solve_sim3.  topk 600 / nsamp 3000 everywhere (2026-12-16,
 # 10% GT oracle + real sweep, parent repo evaluation/solver_sweep10/); proj_thresh = the threshold on the reference-frame
-# G(2,4) overlap, per cell: ScanNet++ 1.97, space 1.965, Spires 1.987; rank_min = the 2-line sample rank check.
+# G(2,4) overlap, per cell: ScanNet++ 1.97, space 1.965, Spires 1.987.
 SOLVER_PRESETS = {
-    'default':   dict(topk=600, nsamp=3000, proj_thresh=1.97, rank_min=1e-3),     # = solve_sim3's own defaults
-    'scannetpp': dict(topk=600, nsamp=3000, proj_thresh=1.97, rank_min=1e-3),
-    'space':     dict(topk=600, nsamp=3000, proj_thresh=1.965, rank_min=1e-3),
-    'space_cad': dict(topk=600, nsamp=3000, proj_thresh=1.965, rank_min=1e-3),
-    'spires':    dict(topk=600, nsamp=3000, proj_thresh=1.987, rank_min=1e-3),
+    'default':   dict(topk=600, nsamp=3000, proj_thresh=1.97),     # = solve_sim3's own defaults
+    'scannetpp': dict(topk=600, nsamp=3000, proj_thresh=1.97),
+    'space':     dict(topk=600, nsamp=3000, proj_thresh=1.965),
+    'space_cad': dict(topk=600, nsamp=3000, proj_thresh=1.965),
+    'spires':    dict(topk=600, nsamp=3000, proj_thresh=1.987),
 }
 CELL_PRESET = {'ScanNet++': 'scannetpp', 'space_cad': 'space_cad', 'space_flash_same': 'space',
                'space_flash_cross': 'space', 'spires_submap': 'spires', 'spires_full': 'spires'}
 
 
 def solve_sim3(p_q, p_r, prob, topk=600, nsamp=3000, proj_thresh=1.97,
-               rank_min=1e-3, seed=0, refit_iters=1, certify=False):
+               seed=0, refit_iters=2, certify=False):
     """lib.sim3_solver.solve_sim3, run in C++ when the extension is built. The samples are drawn here
     with numpy exactly as the numpy solver draws them, so both backends return the same pose.
     certify=True returns (R, t, s, ok): ok False = the pose's inliers do not determine it (reject; see lib CERT_MIN)."""
     if _sim3_solver_cpp is None:
-        return sim3_solver.solve_sim3(p_q, p_r, prob, topk, nsamp, proj_thresh, rank_min, seed, refit_iters, certify)
+        return sim3_solver.solve_sim3(p_q, p_r, prob, topk, nsamp, proj_thresh, seed, refit_iters, certify)
     prob = np.ascontiguousarray(prob)
     if prob.dtype not in (np.float32, np.float64):
         prob = prob.astype(np.float64)
-    T = np.random.default_rng(seed).integers(0, min(topk, prob.size), (nsamp, 2))
-    return _sim3_solver_cpp.solve_sim3(p_q, p_r, prob, topk=topk, proj_thresh=proj_thresh, rank_min=rank_min,
+    T = np.random.default_rng(seed).integers(0, min(topk, prob.size), (sim3_solver.SKEW_ROUNDS * nsamp, 2))  # the lib's draws
+    return _sim3_solver_cpp.solve_sim3(p_q, p_r, prob, topk=topk, nsamp=nsamp, proj_thresh=proj_thresh,
                                        refit_iters=refit_iters, samples=T, certify=certify)
 
 

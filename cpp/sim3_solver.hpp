@@ -12,10 +12,8 @@
 //
 // SAME ALGORITHM AS THE NUMPY CODE: every stage computes the same mathematical quantity, so the two
 // differ only by floating-point rounding. Where the computation is reorganized, and why it is equivalent:
-//  * Sample check sigma_min(J) > rank_min ||J||_F as a Cholesky of J^T J - rank_min^2 tr(J^T J) I (numpy: eigvalsh of J^T J);
-//    J^T J = the sum of two precomputed per-line 7 x 7 Gram blocks.
 //  * Procrustes in closed form (two planes + the in-plane angle). It is the unique Kabsch maximizer whenever
-//    the two directions are not parallel, which the rank check excludes; the SVD is kept as the fallback.
+//    the two directions are not parallel; the SVD is the fallback (parallel samples lose the vote anyway).
 //  * (t, s) by a Schur complement of the same 4x4 normal equations (same 1e-9 ridge, same s > 0 test).
 //  * Inlier test: overlap > thr evaluated as  num > den * (thr - ...)  (den = 1 + |p_f|^2 > 0).
 //  * Selection returns exactly the hypothesis the double count picks (most inliers, first on ties), but
@@ -47,12 +45,14 @@ struct Options {
     int topk = 600;
     int nsamp = 3000;
     double proj_thresh = 1.97;     // on the reference-frame G(2,4) overlap (2026-12-11)
-    double rank_min = 1e-3;        // keep a 2-line sample iff sigma_min of its constraint Jacobian > rank_min * ||J||_F
     uint64_t seed = 0;
-    int refit_iters = 1;           // exact alternating steps after the closed-form L2 refit
+    int refit_iters = 2;           // rounds of (re-collect inliers, one exact G(2,4) step) after the closed-form L2 refit
     bool certify = false;          // also compute the certificate (Pose::ok); the pose is the same either way
 };
 
+constexpr double PAR2 = 1e-18;     // lib PAR2: parallel iff |d1 x d2|^2 <= PAR2
+constexpr double SKEW_H = 1e-9;    // lib SKEW_H: intersecting iff |d1.m2 + d2.m1| / |d1 x d2| <= SKEW_H (map frame units)
+constexpr int SKEW_ROUNDS = 4;     // lib SKEW_ROUNDS: draw rounds of nsamp until nsamp skew pairs
 constexpr double CERT_MIN = 2.1;   // certificate threshold on sigma_min (= lib CERT_MIN)
 
 struct Pose {
@@ -341,24 +341,6 @@ inline void ref_frame(const double* p_r, int nr, V3& c, double& L) {
     if (std::isfinite(med) && med > 0) L = med;
 }
 
-// per-line Gram block J_l^T J_l (7 x 7) of the 2-line Sim(3) constraint Jacobian (port of _rank_ratio): rows d' = d + w x d
-// and m' = (1 + sig) m + tau x d + w x m in (w, tau, sig); d unit, f the line's foot in its map's frame, m = f x d
-using M7 = Eigen::Matrix<double, 7, 7>;
-inline M7 line_gram(const V3& d, const V3& f) {
-    const V3 m = f.cross(d);
-    auto sk = [](const V3& v) { M3 S; S << 0, -v[2], v[1], v[2], 0, -v[0], -v[1], v[0], 0; return S; };
-    Eigen::Matrix<double, 6, 7> J = Eigen::Matrix<double, 6, 7>::Zero();
-    J.block<3, 3>(0, 0) = -sk(d);
-    J.block<3, 3>(3, 0) = -sk(m); J.block<3, 3>(3, 3) = -sk(d); J.block<3, 1>(3, 6) = m;
-    return J.transpose() * J;
-}
-// full-rank test of a 2-line sample: sigma_min(J) > rank_min * ||J||_F  <=>  J^T J - rank_min^2 tr(J^T J) I is positive
-// definite (one 7 x 7 Cholesky, no eigenvalues); J^T J = the sum of the two lines' precomputed Gram blocks
-inline bool full_rank(const M7& Ga, const M7& Gb, double rank_min) {
-    M7 A = Ga + Gb;
-    A.diagonal().array() -= rank_min * rank_min * A.trace();
-    return A.llt().info() == Eigen::Success;
-}
 
 // (t, s) given R on any number of lines (port of _solve_ts): least squares on m_r = s R m_q + t x (R d_q)
 inline bool solve_ts_n(const vector<V3>& dq, const vector<V3>& mq, const vector<V3>& dr, const vector<V3>& mr,
@@ -376,6 +358,18 @@ inline bool solve_ts_n(const vector<V3>& dq, const vector<V3>& mq, const vector<
     if (!(x[3] > 0)) return false;                       // scale check, as everywhere: s > 0 (also false for NaN)
     t = x.head<3>(); s = x[3];
     return true;
+}
+
+// per-line Gram block J_l^T J_l (7 x 7) of the Sim(3) line-constraint Jacobian (the certificate): rows d' = d + w x d and
+// m' = (1 + sig) m + tau x d + w x m in (w, tau, sig); d unit, f the line's foot in the reference frame, m = f x d
+using M7 = Eigen::Matrix<double, 7, 7>;
+inline M7 line_gram(const V3& d, const V3& f) {
+    const V3 m = f.cross(d);
+    auto sk = [](const V3& v) { M3 S; S << 0, -v[2], v[1], v[2], 0, -v[0], -v[1], v[0], 0; return S; };
+    Eigen::Matrix<double, 6, 7> J = Eigen::Matrix<double, 6, 7>::Zero();
+    J.block<3, 3>(0, 0) = -sk(d);
+    J.block<3, 3>(3, 0) = -sk(m); J.block<3, 3>(3, 3) = -sk(d); J.block<3, 1>(3, 6) = m;
+    return J.transpose() * J;
 }
 
 // one step of exact alternating descent on the G(2,4) projection cost (port of _exact_step); false = degenerate
@@ -461,7 +455,7 @@ inline int best_hypothesis(const Corr<double>& C, const Corr<float>& Cf, const v
 // `samples` = nsamp (i, j) index pairs into the top-k list, row-major; nullptr draws them.
 template <typename P>
 Pose solve_sim3(const double* p_q, int nq, const double* p_r, int nr, const P* prob,
-                const Options& o = Options(), const int64_t* samples = nullptr) {
+                const Options& o = Options(), const int64_t* samples = nullptr, int64_t n_pool = 0) {
     using namespace detail;
     Pose out;
     const size_t N = size_t(nr) * nq;
@@ -485,30 +479,33 @@ Pose solve_sim3(const double* p_q, int nq, const double* p_r, int nr, const P* p
         mq[k] = V3(Lq[0], Lq[1], Lq[2]); mr[k] = V3(Lr[0], Lr[1], Lr[2]);
     }
 
-    // each map's own frame (centre c, median line distance L): the reference frame scores and refits, both frames make the
-    // rank check unit-free
-    V3 cq, c; double Lsq, Ls;
-    ref_frame(p_q, nq, cq, Lsq);
+    // the reference map's frame (centre c, median line distance L): scoring and refit
+    V3 c; double Ls;
     ref_frame(p_r, nr, c, Ls);
-    vector<M7> Gq(K), Gr(K);
-    for (int k = 0; k < K; ++k) {
-        auto feet = [](const V3& d, const V3& f, const V3& cc, double L) { V3 x = f - cc; return V3((x - d * d.dot(x)) / L); };
-        V3 fq(C.fq[0][k], C.fq[1][k], C.fq[2][k]), fr(C.fr[0][k], C.fr[1][k], C.fr[2][k]);
-        Gq[k] = line_gram(dqv[k], feet(dqv[k], fq, cq, Lsq));
-        Gr[k] = line_gram(drv[k], feet(drv[k], fr, c, Ls));
-    }
 
-    // random 2-line samples, kept iff the 2-line constraint system has full rank on both maps (not coplanar: neither parallel
-    // nor intersecting)
+    // nsamp SKEW 2-line samples (each map in its own frame), in draw order: `samples` = a pool of n_pool draws (registration.py
+    // passes the lib's SKEW_ROUNDS * nsamp numpy draws), else the built-in generator, SKEW_ROUNDS * nsamp draws at most
+    V3 cq; double Lsq;
+    ref_frame(p_q, nq, cq, Lsq);
+    vector<V3> mqf(K), mrf(K);                                   // moments of the lines in their map's frame (skew test)
+    for (int k = 0; k < K; ++k) {
+        V3 fq(C.fq[0][k], C.fq[1][k], C.fq[2][k]), fr(C.fr[0][k], C.fr[1][k], C.fr[2][k]);
+        V3 x = fq - cq; x = (x - dqv[k] * dqv[k].dot(x)) / Lsq; mqf[k] = x.cross(dqv[k]);
+        V3 y = fr - c;  y = (y - drv[k] * drv[k].dot(y)) / Ls;  mrf[k] = y.cross(drv[k]);
+    }
+    auto skew = [](const V3& d1, const V3& m1, const V3& d2, const V3& m2) {
+        const double c2 = d1.cross(d2).squaredNorm();
+        return c2 > PAR2 && std::abs(d1.dot(m2) + d2.dot(m1)) > SKEW_H * std::sqrt(std::max(c2, PAR2));
+    };
     vector<int> T0, T1;
     T0.reserve(o.nsamp); T1.reserve(o.nsamp);
     Rng rng{o.seed};
-    for (int n = 0; n < o.nsamp; ++n) {
+    const int64_t pool = samples ? n_pool : (int64_t)SKEW_ROUNDS * o.nsamp;
+    for (int64_t n = 0; n < pool && (int)T0.size() < o.nsamp; ++n) {
         int a, b;
         if (samples) { a = (int)samples[2 * n]; b = (int)samples[2 * n + 1]; }
         else { a = (int)rng.below(K); b = (int)rng.below(K); }
-        if (a == b) continue;
-        if (!(full_rank(Gq[a], Gq[b], o.rank_min) && full_rank(Gr[a], Gr[b], o.rank_min))) continue;
+        if (a == b || !skew(dqv[a], mqf[a], dqv[b], mqf[b]) || !skew(drv[a], mrf[a], drv[b], mrf[b])) continue;
         T0.push_back(a); T1.push_back(b);
     }
     const int NS = (int)T0.size();
@@ -526,8 +523,8 @@ Pose solve_sim3(const double* p_q, int nq, const double* p_r, int nr, const P* p
 
     // rotation hypotheses per sample (all of one kind before the next, as in the lib): two sign families, Kabsch on
     // (d1, d2) (P) and on (d1, -d2) (M) -> (d1', d2'), each with its 180-deg twin about the reference common normal;
-    // (t, s) for each; per sample the family with the better 2-line G(2,4) fit (min cost over its twins, P on ties)
-    // is kept, the fit measured in the reference frame as the scoring; non-finite or non-positive-scale ones dropped. No refinement on the 2 lines: the closed form is already their optimum.
+    // (t, s) for each; only s > 0 is kept, which alone picks the family (skew lines: the reciprocal product scales by s,
+    // the wrong family needs s < 0). No refinement on the 2 lines: the closed form is already their optimum.
     vector<M3> Rh; vector<V3> th; vector<double> sh;
     Rh.reserve(2 * NS); th.reserve(2 * NS); sh.reserve(2 * NS);
     vector<M3> Rpp(NS), Rpm(NS);
@@ -538,11 +535,8 @@ Pose solve_sim3(const double* p_q, int nq, const double* p_r, int nr, const P* p
         Rpp[n] = procrustes2(qa, qb, ra, rb);
         Rpm[n] = procrustes2(qa, qbn, ra, rb);
     }
-    vector<M3> R4(4 * (size_t)NS); vector<V3> t4(4 * (size_t)NS); vector<double> s4(4 * (size_t)NS), c4(4 * (size_t)NS);
-    vector<char> f4(4 * (size_t)NS);
     for (int pass = 0; pass < 4; ++pass)
         for (int n = 0; n < NS; ++n) {
-            const size_t h = (size_t)pass * NS + n;
             const int a = T0[n], b = T1[n];
             M3 R = pass < 2 ? Rpp[n] : Rpm[n];
             if (pass % 2 == 1) {                                 // 180 deg about the common normal: (2 e e^T - I) R
@@ -555,34 +549,8 @@ Pose solve_sim3(const double* p_q, int nq, const double* p_r, int nr, const P* p
             const double* mrp[2] = {mr[a].data(), mr[b].data()};
             double t[3], s;
             solve_ts(dq, mqp, dr, mrp, R, t, s);
-            f4[h] = s > 0;                                       // finite: guaranteed by the rank check; s <= 0 is not a Sim(3)
-            R4[h] = R; t4[h] = V3(t[0], t[1], t[2]); s4[h] = s;    // already in the reference frame
-            double c = std::numeric_limits<double>::infinity();
-            if (f4[h]) {                                         // 2-line cost sum (4 - 2 overlap), as the lib
-                c = 0.0;
-                const int ab[2] = {a, b};
-                for (int l = 0; l < 2; ++l) {
-                    const int k = ab[l];
-                    V3 dqk(Cn.dq[0][k], Cn.dq[1][k], Cn.dq[2][k]), fqk(Cn.fq[0][k], Cn.fq[1][k], Cn.fq[2][k]);
-                    V3 drk(Cn.dr[0][k], Cn.dr[1][k], Cn.dr[2][k]), frk(Cn.fr[0][k], Cn.fr[1][k], Cn.fr[2][k]);
-                    V3 v = R * dqk, p = s * (R * fqk) + t4[h];
-                    p -= v * v.dot(p);
-                    double ir = Cn.ir[k], np2 = 1.0 + p.squaredNorm();
-                    double ov = v.dot(drk) * v.dot(drk) + v.dot(frk) * v.dot(frk) * ir * ir +
-                                (p.dot(drk) * p.dot(drk) + (p.dot(frk) + 1.0) * (p.dot(frk) + 1.0) * ir * ir) / np2;
-                    c += 4.0 - 2.0 * ov;
-                }
-            }
-            c4[h] = c;
-        }
-    vector<char> famM(NS);
-    for (int n = 0; n < NS; ++n)
-        famM[n] = std::min(c4[2 * (size_t)NS + n], c4[3 * (size_t)NS + n]) < std::min(c4[n], c4[(size_t)NS + n]);
-    for (int pass = 0; pass < 4; ++pass)
-        for (int n = 0; n < NS; ++n) {
-            const size_t h = (size_t)pass * NS + n;
-            if (!f4[h] || famM[n] != (pass >= 2)) continue;
-            Rh.push_back(R4[h]); th.push_back(t4[h]); sh.push_back(s4[h]);
+            if (!(s > 0)) continue;                              // finite (1e-9 ridge); s <= 0 is not a Sim(3)
+            Rh.push_back(R); th.push_back(V3(t[0], t[1], t[2])); sh.push_back(s);    // already in the reference frame
         }
     if (Rh.empty()) return out;
 
@@ -592,7 +560,8 @@ Pose solve_sim3(const double* p_q, int nq, const double* p_r, int nr, const P* p
     M3 R = Rh[b]; V3 t = th[b]; double s = sh[b];
 
     // refit it on its inliers (overlap > thr, in double, the same expansion as the count): closed-form L2 (Kabsch on
-    // the sign-aligned directions, (t, s) least squares on the moments), then refit_iters exact alternating steps
+    // the sign-aligned directions, (t, s) least squares on the moments), then refit_iters rounds of (re-collect the inliers
+    // under the current pose, one exact alternating step on them)
     vector<V3> idq, ifq, idr, ifr;
     auto inliers = [&](const M3& R, const V3& t, double s) {
         idq.clear(); ifq.clear(); idr.clear(); ifr.clear();
@@ -622,8 +591,10 @@ Pose solve_sim3(const double* p_q, int nq, const double* p_r, int nr, const P* p
         const M3 Rl = svd.matrixU() * D * svd.matrixV().transpose();
         V3 tl; double sl;
         if (solve_ts_n(idq, imq, idr, imr, Rl, tl, sl)) { R = Rl; t = tl; s = sl; }
-        for (int it = 0; it < o.refit_iters; ++it)
-            if (!exact_step(idq, ifq, idr, ifr, R, t, s)) break;
+    }
+    for (int it = 0; it < o.refit_iters; ++it) {                    // refit_iters rounds: re-collect the inliers under the
+        inliers(R, t, s);                                            // current pose, then one exact G(2,4) step on them
+        if (idq.size() < 2 || !exact_step(idq, ifq, idr, ifr, R, t, s)) break;
     }
 
     // certificate (port of _certificate): sigma_min of the Sim(3) Jacobian over the final pose's inlier reference lines

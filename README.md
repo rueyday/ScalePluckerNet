@@ -96,24 +96,34 @@ ScanNet++ 1.97, space 1.965, Spires 1.987 (`default` = 1.97). The command line p
 
 ## The Sim(3) estimator (FINAL 2026-12-17)
 
-`solve_sim3(p_q, p_r, prob, topk=600, nsamp=3000, proj_thresh=1.97, rank_min=1e-3, seed=0, refit_iters=1, certify=False)`:
+Ablation against a naive line RANSAC, step by step (accuracy, precision and C++ time on 5%-inlier GT correspondences,
+600 per pair): `baselines/solver/README.md` in the parent repo.
+
+`solve_sim3(p_q, p_r, prob, topk=600, nsamp=3000, proj_thresh=1.97, seed=0, refit_iters=2, certify=False)`:
 
 1. candidate correspondences = the top-`topk` matcher scores (many-to-many);
-2. `nsamp` random 2-line samples, kept iff their constraint system has full rank on both maps: two lines give 8
-   constraints for Sim(3)'s 7 DOF, and the rank drops exactly when the lines are coplanar (parallel: the pose can slide
-   and spin along them; intersecting: a scaling about the meeting point fixes both, so the scale is free).
-   Test: `sigma_min(J) > rank_min ||J||_F` for the 12 x 7 constraint Jacobian J, lines in each map's own frame, so it
-   is unit-free;
+2. `nsamp` random SKEW 2-line samples: two lines give 8 constraints for Sim(3)'s 7 DOF, and only coplanar pairs are
+   degenerate (parallel: no rotation, the pose can slide and spin along them; intersecting: a scaling about the meeting
+   point fixes both, so the scale is free). A pair is skew iff, in each map's own frame (centre c, median line distance
+   L), `|d1 x d2|^2 > 1e-18` and its line distance `|d1.m2 + d2.m1| / |d1 x d2| > 1e-9`. Samples are drawn (numpy
+   `default_rng(seed)`) in rounds of `nsamp` until there are `nsamp` skew pairs (at most 4 rounds), so degenerate pairs
+   cost no budget. A cheap test, not a filter for quality: near-degenerate samples lose the vote anyway (a rank check
+   rejecting them changed nothing: strict on the 5% GT oracle 1184 vs 1185 without, real v156 509 vs 509, 2026-12-17);
+   exact degeneracies are what it removes (one line in two many-to-many candidates; segments sharing an endpoint);
 3. per sample, both sign families are solved -- Kabsch on (d1, d2) and on (d1, -d2), each plus its 180-degree
    turn about the reference lines' common normal, `(t, s)` by least squares on `m_r = s R m_q + t x (R d_q)` --
-   and only the family with the better 2-line G(2,4) fit is kept (2 hypotheses per sample). A 2-line Sim(3) has
-   exactly two solutions, a pose and its twin, in the family whose relative sign fits; choosing it by fit rather
-   than by `sign(d1.d2)` matters because that sign is noise near 90 degrees, where Manhattan scenes put most samples;
+   and only hypotheses with `s > 0` are kept. That alone leaves exactly one family (2 hypotheses per sample): for
+   skew lines the reciprocal product `w = d1.m2 + d2.m1` scales by `s` under a similarity,
+   and flipping one line's sign negates it, so the wrong family can only fit with `s < 0` (one family left on every
+   one of 266k samples, oracle and real; exactly parallel reference lines have no twin). No `sign(d1.d2)` test is
+   needed (that sign is noise near 90 degrees, where Manhattan scenes put most samples);
 4. the hypothesis with the most G(2,4) inliers wins (`||Yq^T Yr||_F^2 > proj_thresh`, the first on ties), counted
    with an exact early exit;
 5. refit on the winner's inliers: closed-form L2 (Kabsch on the sign-aligned directions, then `(t, s)` least squares
-   on the moments), then `refit_iters` exact alternating steps on the G(2,4) projection cost (closed-form blocks,
-   monotone on the cost, the true pose a fixed point).
+   on the moments), then `refit_iters` (2) rounds of: re-collect the inliers under the current pose, one exact
+   alternating step on their G(2,4) projection cost (closed-form blocks, monotone on the cost, the true pose a fixed
+   point). Re-collecting matters more than the step itself: on the 5% GT table, one step on the winner's inliers gives
+   85.1% strict, two re-collected rounds 87.4% -- equal to Gauss-Newton on the same cost (87.5%) at less cost.
 
 Steps 3-5 run in the REFERENCE FRAME: positions measured from the reference map's least-squares centre c (the point
 closest to all its lines) and divided by L = the median distance of its lines from c, so the threshold means the same
@@ -130,7 +140,7 @@ inlier count (AUC .93 vs .79).
 
 **Two backends, one result.** `lib/sim3_solver.py` is the readable numpy reference. `cpp/` is the
 optimized port, which `registration.solve_sim3` uses whenever the extension is built. It draws the
-samples with numpy exactly as the reference does, so the pose matches (600/600 real solves, pose and certificate);
+sample pool with numpy exactly as the reference does (`4 x nsamp` draws, filtered identically), so the pose matches (599/600 real solves; the last is a scale-collapsed failure in both, equal to 6.5e-6);
 on the real cells ~13 ms vs ~100 ms per solve single-threaded. It is the same algorithm: every speed-up
 either skips work that provably cannot change the winner (exact early exit, a direction-only upper bound
 on the inlier count) or scores in float32 with a rounding guard that falls back to double whenever float
@@ -177,5 +187,5 @@ benchmarks many times; rank checkpoints by registration on the parent repo's cel
 **matcher** is invariant by construction (above). The **solver** never canonicalizes: foot points `d x m` and
 the G(2,4) projector are sign-invariant, the `(t, s)` solve sign-aligns each line to its reference
 (`sign((R d_q).d_r)`), and a 2-line sample solves both relative signs (each with its 180-degree twin about the
-common normal, which maps each line onto itself reversed) and keeps the family that fits; the G(2,4) inlier count
+common normal, which maps each line onto itself reversed), and `s > 0` keeps the family that fits; the G(2,4) inlier count
 arbitrates between the samples.

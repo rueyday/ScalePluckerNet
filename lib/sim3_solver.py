@@ -7,13 +7,18 @@ Sim(3) registration of two Plücker line maps from matcher correspondences.
 
 The result maps query lines onto reference lines:  d_r = R d_q,  m_r = s R m_q + t x d_r.
 
-1. candidates = the top-k matcher scores;  2. random 2-line samples, kept iff full rank on both maps;
-3. per sample the better-fitting sign family (2 hypotheses);  4. most G(2,4) inliers wins;  5. refit on its inliers.
+1. candidates = the top-k matcher scores;  2. random skew 2-line samples;  3. two sign families x twin, s > 0 kept (= one family,
+2 hypotheses);  4. most G(2,4) inliers wins;  5. refit: closed-form L2 on its inliers, then refit_iters rounds of
+(re-collect the inliers under the current pose, one exact G(2,4) step).
 Steps 3-5 work in the REFERENCE frame: positions from the reference map's least-squares centre c (the point closest to all
 its lines) divided by L = the median distance of its lines from c, so the inlier threshold means the same at every scene
 size.  The C++ port (cpp/sim3_solver.hpp) is the same algorithm.
 """
 import numpy as np
+
+PAR2 = 1e-18          # a 2-line sample is parallel iff |d1 x d2|^2 <= PAR2 (rotation undefined)
+SKEW_H = 1e-9         # ... and intersecting iff its line distance |d1.m2 + d2.m1| / |d1 x d2| <= SKEW_H (map frame units)
+SKEW_ROUNDS = 4       # samples are drawn in rounds of nsamp until nsamp skew pairs (at most this many rounds)
 
 CERT_MIN = 2.1   # certificate threshold on sigma_min (2026-12-17; real v156 cells: 2/2905 strict solves flagged, 44% of failures)
 
@@ -92,15 +97,6 @@ def _jacobian(d, m):
     z1, z3 = np.zeros(d.shape + (1,)), np.zeros(d.shape + (3,))
     return np.concatenate([np.concatenate([-_skew(d), z3, z1], -1),
                            np.concatenate([-_skew(m), -_skew(d), m[..., None]], -1)], -2)
-
-
-def _rank_ratio(d, f, T):
-    """Solvability of 2-line samples T (n, 2) of one map (unit d, feet f in the map's own frame): sigma_min / ||J||_F of the
-    12 x 7 Jacobian.  Two lines give 8 constraints for 7 DOF; the rank drops iff they are coplanar (parallel or intersecting)."""
-    J = _jacobian(d[T], np.cross(f, d)[T]).reshape(len(T), 12, 7)
-    A = np.swapaxes(J, 1, 2) @ J
-    tr = np.trace(A, axis1=1, axis2=2)
-    return np.sqrt(np.maximum(np.linalg.eigvalsh(A)[:, 0], 0.0) / np.where(tr > 0, tr, 1.0))
 
 
 def _certificate(d, f):
@@ -200,8 +196,29 @@ def _refit(dq, fq, dr, fr, R, t, s, iters):
     return R, t, float(s)
 
 
-def solve_sim3(p_q, p_r, prob, topk=600, nsamp=3000, proj_thresh=1.97, rank_min=1e-3, seed=0, refit_iters=1,
-               certify=False):
+def _is_skew(d, f, T):
+    """2-line samples T (n, 2) of one map that are SKEW: not parallel and not intersecting (d unit, f feet in the map's frame)."""
+    a, b = T[:, 0], T[:, 1]
+    c2 = _dot(*(2 * [np.cross(d[a], d[b])]))
+    w = np.abs(_dot(d[a], np.cross(f[b], d[b])) + _dot(d[b], np.cross(f[a], d[a])))      # reciprocal product d1.m2 + d2.m1
+    return (a != b) & (c2 > PAR2) & (w > SKEW_H * np.sqrt(np.maximum(c2, PAR2)))
+
+
+def _samples(dq, fq, dr, fr, k, nsamp, seed):
+    """nsamp skew 2-line samples: numpy default_rng(seed) draws rounds of (nsamp, 2) candidate indices, the skew pairs (on
+    both maps) are kept in draw order, until nsamp (at most SKEW_ROUNDS rounds; registration.py hands the C++ port the same
+    SKEW_ROUNDS * nsamp draws, which it filters identically)."""
+    rng, out, n = np.random.default_rng(seed), [], 0
+    for _ in range(SKEW_ROUNDS):
+        T = rng.integers(0, k, (nsamp, 2))
+        T = T[_is_skew(dq, fq, T) & _is_skew(dr, fr, T)]
+        out.append(T); n += len(T)
+        if n >= nsamp:
+            break
+    return np.concatenate(out)[:nsamp]
+
+
+def solve_sim3(p_q, p_r, prob, topk=600, nsamp=3000, proj_thresh=1.97, seed=0, refit_iters=2, certify=False):
     """Sim(3) estimate (R, t, s) from a matcher probability matrix, in the caller's frame.  certify=True returns
     (R, t, s, ok) instead: ok = sigma_min of the Sim(3) Jacobian over the pose's inliers >= CERT_MIN (the pose is unchanged;
     ok False = the inliers do not determine it, reject)."""
@@ -217,19 +234,17 @@ def solve_sim3(p_q, p_r, prob, topk=600, nsamp=3000, proj_thresh=1.97, rank_min=
     c, Ls = _frame(*_dir_foot(np.asarray(p_r, float)))
     fr = _frame_feet(dr, fr, c, Ls)                               # reference lines in the reference frame from here on
 
-    # 2. random 2-line samples, kept iff the 2-line constraint system has full rank on both maps (each in its own frame:
-    #    unit-free), i.e. the lines are neither parallel nor intersecting
-    T = np.random.default_rng(seed).integers(0, k, (nsamp, 2))
-    T = T[T[:, 0] != T[:, 1]]
-    T = T[(_rank_ratio(dq, _frame_feet(dq, fq, cq, Lsq), T) > rank_min) & (_rank_ratio(dr, fr, T) > rank_min)]
+    # 2. nsamp random SKEW 2-line samples (each map in its own frame): parallel pairs have no rotation, intersecting ones no scale.
+    #    Drawn until there are nsamp, so degenerate pairs cost no budget.
+    T = _samples(dq, _frame_feet(dq, fq, cq, Lsq), dr, fr, k, nsamp, seed)
     if len(T) == 0:
         return fail
 
     # 3. hypotheses: two sign families, Kabsch on (d1, d2) (P) and on (d1, -d2) (M), each with its 180-deg twin about the
-    #    reference lines' common normal (it maps each line onto itself, reversed), then (t, s).  A 2-line Sim(3) has exactly
-    #    two solutions (a pose and its twin) in the family whose relative sign fits (both fit at 90 deg), so the family with
-    #    the better 2-line G(2,4) fit is kept (min over its twins, P on ties), not the one by sign(d1.d2) (noise near 90 deg).
-    #    s <= 0 is dropped BEFORE the choice: a negative-scale twin can make the wrong family look better (2026-12-16).
+    #    reference lines' common normal (it maps each line onto itself, reversed), then (t, s); only s > 0 is kept.  That
+    #    alone picks the family: for skew lines the reciprocal product w = d1.m2 + d2.m1 scales by s under a similarity, and
+    #    flipping one line negates it, so the wrong family needs s < 0 (2026-12-17: one family left on every one of 266k
+    #    samples, oracle and real).
     D = dq[T]
     Rp = _procrustes(D, dr[T])
     Rm = _procrustes(D * np.array([1.0, -1.0])[None, :, None], dr[T])
@@ -238,12 +253,8 @@ def solve_sim3(p_q, p_r, prob, topk=600, nsamp=3000, proj_thresh=1.97, rank_min=
     F = 2 * n[:, :, None] * n[:, None, :] - np.eye(3)
     R = np.concatenate([Rp, F @ Rp, Rm, F @ Rm])
     TT = np.tile(T, (4, 1))
-    t, s = _solve_ts(dq[TT], Lq[TT, :3], dr[TT], np.cross(fr, dr)[TT], R)    # finite: guaranteed by the rank check
+    t, s = _solve_ts(dq[TT], Lq[TT, :3], dr[TT], np.cross(fr, dr)[TT], R)    # finite: the (t, s) solve has a 1e-9 ridge
     ok = s > 0
-    ov = _overlap(R, np.where(ok[:, None], t, 0.0), np.where(ok, s, 1.0), dq[TT], fq[TT], dr[TT], fr[TT])
-    cost = np.where(ok, (4.0 - 2.0 * ov).sum(-1), np.inf).reshape(4, -1)
-    fam_m = np.minimum(cost[2], cost[3]) < np.minimum(cost[0], cost[1])
-    ok &= np.concatenate([~fam_m, ~fam_m, fam_m, fam_m])
     R, t, s = R[ok], t[ok], s[ok]
     if len(R) == 0:
         return fail
@@ -251,7 +262,13 @@ def solve_sim3(p_q, p_r, prob, topk=600, nsamp=3000, proj_thresh=1.97, rank_min=
     # 4. most inliers wins;  5. refit on its inliers
     b = _best_hypothesis(R, t, s, dq, fq, dr, fr, proj_thresh)
     inl = _inliers(R[b], t[b], s[b], dq, fq, dr, fr, proj_thresh)
-    R, t, s = _refit(dq[inl], fq[inl], dr[inl], fr[inl], R[b], t[b], float(s[b]), refit_iters)
+    R, t, s = _refit(dq[inl], fq[inl], dr[inl], fr[inl], R[b], t[b], float(s[b]), 0)       # closed-form L2 on the winner's inliers
+    for _ in range(refit_iters):            # rounds: re-collect the inliers under the current pose, one exact step on them
+        inl = _inliers(R, t, s, dq, fq, dr, fr, proj_thresh)
+        step = _exact_step(dq[inl], fq[inl], dr[inl], fr[inl], R, t, s) if inl.sum() >= 2 else None
+        if step is None:
+            break
+        R, t, s = step
     out = (R, t * Ls + c, s * Ls)
     if certify:
         inl = _inliers(R, t, s, dq, fq, dr, fr, proj_thresh)
