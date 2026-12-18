@@ -30,7 +30,7 @@ except ImportError:
 MAX_LINES = 4000      # lines per map, uniformly sampled above it (= the training cap; Ruey 2026-11-03, was 5000)
 
 # Per-cell solver presets: parameters only, the algorithm is the same solve_sim3.  topk 600 / nsamp 3000 everywhere (2026-12-16,
-# 10% GT oracle + real sweep, parent repo evaluation/solver_sweep10/); proj_thresh = the threshold on the reference-frame
+# 10% GT oracle + real sweep; parent repo baselines/solver/README.md); proj_thresh = the threshold on the reference-frame
 # G(2,4) overlap, per cell: ScanNet++ 1.97, space 1.965, Spires 1.987.
 SOLVER_PRESETS = {
     'default':   dict(topk=600, nsamp=3000, proj_thresh=1.97),     # = solve_sim3's own defaults

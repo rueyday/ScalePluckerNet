@@ -102,7 +102,7 @@ def _jacobian(d, m):
 def _certificate(d, f):
     """sigma_min of the 7-DOF Sim(3) Jacobian over a pose's inlier reference lines (unit d, frame feet f; unit-free).  Small =
     the inliers do not pin the pose down (parallel: slide / spin about d; coplanar or concurrent: scale free; too few).
-    Study: evaluation/solver_sweep10/certificate/."""
+    Table and study summary: baselines/solver/README.md (parent repo)."""
     if len(d) < 2:
         return 0.0
     J = _jacobian(d, np.cross(f, d)).reshape(-1, 7)
